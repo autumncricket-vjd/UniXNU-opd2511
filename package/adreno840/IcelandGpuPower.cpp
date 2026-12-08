@@ -695,7 +695,18 @@ bool zapLoad() {
     return true;
 }
 
-int ringWrite(void *, uint32_t reg, uint32_t value) { return gwr(nullptr, IGM_WIN_GPU, reg * 4, value); }
+static int gDcvsWait;
+static volatile uint32_t gDcvsIdleSleep = 0;
+int ringWrite(void *, uint32_t reg, uint32_t value) {
+    int rc = gwr(nullptr, IGM_WIN_GPU, reg * 4, value);
+    if (__atomic_load_n(&gDcvsIdleSleep, __ATOMIC_ACQUIRE) &&
+        ml_get_interrupts_enabled() && !ml_at_interrupt_context() && get_preemption_level() == 0) {
+        if (__atomic_exchange_n(&gDcvsIdleSleep, 0u, __ATOMIC_ACQ_REL)) {
+            thread_wakeup(event_t(&gDcvsWait));
+        }
+    }
+    return rc;
+}
 int ringRead(void *, uint32_t reg, uint32_t *value) { return grd(nullptr, IGM_WIN_GPU, reg * 4, value); }
 int ringBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); return 0; }
 int ringPublish(void *, const volatile uint32_t *, size_t) { __asm__ volatile("dsb sy" ::: "memory"); return 0; }
@@ -855,7 +866,6 @@ int clientRound(IOService *service) {
     return matched;
 }
 
-static int gDcvsWait;
 static uint32_t gDcvsLevel, gDcvsChanges;
 static uint64_t gpuDcvsBusyTicks() {
     uint32_t hi = 0, lo = 0, hi2 = 0;
@@ -887,6 +897,7 @@ static uint32_t gpuDcvsLevelFor(uint64_t hz, uint32_t top) {
     return l;
 }
 extern "C" void iceland_gpu_activity_notify(uint32_t busyPct) __attribute__((weak_import));
+extern "C" int32_t iceland_soc_max_temp_deci(void) __attribute__((weak_import));
 static void gpuDcvsThread(void *, wait_result_t) {
     uint32_t topMax = IHF_GPU_LEVELS - 1, arg = 0, minLevel = 1;
     if (PE_parse_boot_argn("iceland-gpu-dcvs-max", &arg, sizeof arg) && arg >= 1 && arg < IHF_GPU_LEVELS) topMax = arg;
@@ -895,7 +906,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
     uint64_t bootBwTicks = 0;
     nanoseconds_to_absolutetime(45ull * NSEC_PER_SEC, &bootBwTicks);
     __atomic_store_n(&gDcvsBootEndTicks, mach_absolute_time() + bootBwTicks, __ATOMIC_RELEASE);
-    const uint32_t start = topMax >= 3 ? 3 : 1;
+    const uint32_t standbyLvl = (topMax >= 5) ? 5 : topMax; // L5 = 342 MHz sweet-spot standby
+    const uint32_t start = topMax >= 5 ? 5 : 1;
     uint32_t cur = minLevel > start ? minLevel : start;
     gDcvsLevel = cur;
     gwr(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_AO_GPU_CX_BUSY_MASK), 0xff000000u);
@@ -904,22 +916,25 @@ static void gpuDcvsThread(void *, wait_result_t) {
         gwr(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_POWER_COUNTER_SELECT_XO0), (sel & ~0xffu) | (1u << 5));
     gwr(nullptr, IGM_WIN_GMU, IGM_GMU(IGM_POWER_COUNTER_ENABLE), 1);
     if (gpuDcvsVote(cur)) gDcvsLevel = cur;
-    IOLog("iceland-gpu: DCVS 120Hz on levels %u..%u (%u..%u MHz), start %u MHz\n", minLevel, topMax,
+    IOLog("iceland-gpu: SM8850P DCVS 120Hz on levels %u..%u (%u..%u MHz), start %u MHz\n", minLevel, topMax,
           ihf_gpu_levels[minLevel].khz / 1000, ihf_gpu_levels[topMax].khz / 1000, ihf_gpu_levels[cur].khz / 1000);
     uint64_t boostTicks = 0;
-    nanoseconds_to_absolutetime(150ull * NSEC_PER_MSEC, &boostTicks);
+    nanoseconds_to_absolutetime(120ull * NSEC_PER_MSEC, &boostTicks);
     uint64_t lastBusy = gpuDcvsBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, boostUntil = 0, boostHz = 0;
     uint32_t down = 0, hold = 0;
+    uint32_t thermalTop = topMax;
     uint32_t lastSubmitted = gRing.lastSubmitted();
     uint64_t lastSubmitT = 0;
     bool isIdleFloor = false;
     bool bootBwDone = false;
     for (;;) {
         uint64_t deadline;
-        clock_interval_to_deadline(isIdleFloor ? 40 : 8, NSEC_PER_MSEC, &deadline);
+        clock_interval_to_deadline(isIdleFloor ? 16 : 8, NSEC_PER_MSEC, &deadline);
+        if (isIdleFloor) __atomic_store_n(&gDcvsIdleSleep, 1u, __ATOMIC_RELEASE);
         (void)assert_wait_deadline(event_t(&gDcvsWait), THREAD_UNINT, deadline);
         thread_block(THREAD_CONTINUE_NULL);
+        __atomic_store_n(&gDcvsIdleSleep, 0u, __ATOMIC_RELEASE);
         const uint64_t busy = gpuDcvsBusyTicks(), t = mach_absolute_time();
         uint64_t ns = 0, sinceSubmit = 0;
         absolutetime_to_nanoseconds(t - lastT, &ns);
@@ -932,9 +947,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
         if (submitted != lastSubmitted) {
             if (lastSubmitT) {
                 absolutetime_to_nanoseconds(t - lastSubmitT, &sinceSubmit);
-                if (sinceSubmit >= 40ull * NSEC_PER_MSEC) {
-                    boostHz = 2ull * uint64_t(ihf_gpu_levels[cur].khz) * 1000;
-                    if (boostHz < 900000000ull) boostHz = 900000000ull;
+                if (sinceSubmit >= 32ull * NSEC_PER_MSEC) {
+                    // Wake burst to 578 MHz (L11) sweet-spot for instant 120Hz frame delivery
+                    boostHz = (uint64_t(ihf_gpu_levels[cur].khz) * 1500ull);
+                    if (boostHz < 578000000ull) boostHz = 578000000ull;
                     boostUntil = t + boostTicks;
                 }
             }
@@ -943,20 +959,32 @@ static void gpuDcvsThread(void *, wait_result_t) {
         }
         const bool pending = int32_t(submitted - gRing.completedFence()) > 0;
         const bool active = busyNs > 0 || pending;
+        const uint32_t busyPct = static_cast<uint32_t>((busyNs * 100ull) / ns);
         if (active && &iceland_gpu_activity_notify) {
-            iceland_gpu_activity_notify(static_cast<uint32_t>((busyNs * 100ull) / ns));
+            iceland_gpu_activity_notify(busyPct);
         }
-        const uint32_t top = topMax;
+        // SoC TSENS thermal guard for sustained 3D workloads (hysteresis 92/98 -> 85 C)
+        if (&iceland_soc_max_temp_deci) {
+            const int32_t socT = iceland_soc_max_temp_deci();
+            if (socT >= 980) {
+                thermalTop = (topMax > 14u) ? 14u : topMax; // 826 MHz
+            } else if (socT >= 920) {
+                thermalTop = (topMax > 16u) ? 16u : topMax; // 967 MHz
+            } else if (socT <= 850) {
+                thermalTop = topMax;
+            }
+        }
+        const uint32_t top = (thermalTop < topMax) ? thermalTop : topMax;
         uint64_t floor = t < boostUntil ? gpuDcvsLevelFor(boostHz, top) : minLevel;
         if (floor > top) floor = top;
         const uint64_t curHz = uint64_t(ihf_gpu_levels[cur].khz) * 1000;
         const uint64_t need = busyNs * curHz * 2 / ns;
-        runNs = busyNs * 100 >= ns * 75 ? runNs + ns : 0;
+        runNs = busyPct >= 70u ? runNs + ns : 0;
         uint32_t want = cur;
-        if (busyNs * 100 > ns * 60 || runNs >= 24ull * NSEC_PER_MSEC) {
+        if (busyPct > 80u || runNs >= 24ull * NSEC_PER_MSEC) {
             want = top;
         } else {
-            const uint32_t up = gpuDcvsLevelFor(need * 12 / 10, top);
+            const uint32_t up = gpuDcvsLevelFor(need * 115 / 100, top);
             if (up > cur) want = up;
             else if (active) {
                 if (cur > 1 && need * 10 <= uint64_t(ihf_gpu_levels[cur - 1].khz) * 1000 * 7) {
@@ -965,11 +993,16 @@ static void gpuDcvsThread(void *, wait_result_t) {
             } else {
                 uint64_t idleNs = 0;
                 absolutetime_to_nanoseconds(t - idleSince, &idleNs);
-                if (idleNs >= 160ull * NSEC_PER_MSEC && cur > minLevel) want = minLevel;
+                if (idleNs >= 240ull * NSEC_PER_MSEC && cur > minLevel) {
+                    want = minLevel;
+                } else if (idleNs >= 80ull * NSEC_PER_MSEC && cur > standbyLvl) {
+                    want = standbyLvl;
+                }
             }
         }
         if (active) idleSince = t;
         if (want < floor) want = floor;
+        if (want > top) want = top;
         const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
         if (want != cur || bootBwExpired) {
             if (gpuDcvsVote(want)) {
