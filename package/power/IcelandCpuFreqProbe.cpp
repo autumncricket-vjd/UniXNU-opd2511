@@ -63,9 +63,9 @@ constexpr uint32_t kFcDbSet       = 0xfu;
 // SM8850P CPU TSENS TM blocks: tsens1 (0x0c22a000, 12 sensors -> dom0), tsens3 (0x0c22c000, 4 sensors -> dom1)
 constexpr uint64_t kTsensBase[2]  = { 0x0c22a000ULL, 0x0c22c000ULL };
 constexpr uint32_t kTsensCount[2] = { 12u, 4u };
-constexpr int32_t  kHotDeci       = 880;   // 88.0 C: gentle step down
-constexpr int32_t  kCoolDeci      = 840;   // 84.0 C: climb back fast
-constexpr int32_t  kTooHotDeci    = 1050;  // 105.0 C: immediate floor
+constexpr int32_t  kHotDeci       = 850;   // 85.0 C: auto step down 1 level per 500 ms
+constexpr int32_t  kCoolDeci      = 800;   // 80.0 C: auto climb back +1 level per 500 ms
+constexpr int32_t  kTooHotDeci    = 1020;  // 102.0 C: emergency floor
 
 // Standard ARM SCMI shared memory layout (DEN0056)
 struct ScmiShmem {

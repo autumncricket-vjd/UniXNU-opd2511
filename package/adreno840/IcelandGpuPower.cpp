@@ -924,6 +924,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
     uint64_t runNs = 0, boostUntil = 0, boostHz = 0;
     uint32_t down = 0, hold = 0;
     uint32_t thermalTop = topMax;
+    uint64_t lastThermalT = lastT;
+    const uint32_t thermalFloor = (topMax > 14u) ? 14u : minLevel; // L14 = 826 MHz high-perf thermal floor
     uint32_t lastSubmitted = gRing.lastSubmitted();
     uint64_t lastSubmitT = 0;
     bool isIdleFloor = false;
@@ -963,15 +965,23 @@ static void gpuDcvsThread(void *, wait_result_t) {
         if (active && &iceland_gpu_activity_notify) {
             iceland_gpu_activity_notify(busyPct);
         }
-        // SoC TSENS thermal guard for sustained 3D workloads (hysteresis 92/98 -> 85 C)
+        // SoC TSENS per-level thermal step-down (checked every 500 ms, performance-first):
+        //   >= 95.0 C: step down 1 GPU level per 500 ms (1200 -> 1050 -> 967 -> 902 -> 826)
+        //   >= 102.0 C: step down 2 GPU levels per 500 ms
+        //   <= 90.0 C: climb back +1 GPU level per 500 ms up to full 1200 MHz
         if (&iceland_soc_max_temp_deci) {
-            const int32_t socT = iceland_soc_max_temp_deci();
-            if (socT >= 980) {
-                thermalTop = (topMax > 14u) ? 14u : topMax; // 826 MHz
-            } else if (socT >= 920) {
-                thermalTop = (topMax > 16u) ? 16u : topMax; // 967 MHz
-            } else if (socT <= 850) {
-                thermalTop = topMax;
+            uint64_t thNs = 0;
+            absolutetime_to_nanoseconds(t - lastThermalT, &thNs);
+            if (thNs >= 500ull * NSEC_PER_MSEC) {
+                lastThermalT = t;
+                const int32_t socT = iceland_soc_max_temp_deci();
+                if (socT >= 1020) {
+                    thermalTop = (thermalTop > thermalFloor + 2u) ? (thermalTop - 2u) : thermalFloor;
+                } else if (socT >= 950) {
+                    if (thermalTop > thermalFloor) --thermalTop;
+                } else if (socT <= 900 && thermalTop < topMax) {
+                    ++thermalTop;
+                }
             }
         }
         const uint32_t top = (thermalTop < topMax) ? thermalTop : topMax;
