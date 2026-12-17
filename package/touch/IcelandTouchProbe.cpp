@@ -462,9 +462,8 @@ void touchWorker(void *arg, wait_result_t) {
                 const uint32_t totalDrops = tnoise.drops_flood + tnoise.drops_cool + tnoise.drops_jump;
                 if (noiseLogged < 8u || (totalDrops % 100u) == 0u) {
                     ++noiseLogged;
-                    iceland_power_log("iceland-touch: noise-filter %s (cnt=%u flood=%u cool=%u jump=%u)\n",
-                                      noiseAct == ICELAND_TNOISE_LIFT ? "LIFT" : "DROP",
-                                      cnt, tnoise.drops_flood, tnoise.drops_cool, tnoise.drops_jump);
+                    iceland_power_log("iceland-touch: nf %u c=%u (%u/%u/%u)\n",
+                                      (unsigned)noiseAct, cnt, tnoise.drops_flood, tnoise.drops_cool, tnoise.drops_jump);
                 }
                 if (noiseAct == ICELAND_TNOISE_LIFT && prevCount > 0u) {
                     publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);

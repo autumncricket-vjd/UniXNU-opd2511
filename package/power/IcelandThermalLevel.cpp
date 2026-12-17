@@ -114,8 +114,7 @@ unsigned currentLevel() {
             const bool nowStale = (gStaleRounds >= 3u);
             if (nowStale != gCpuStale) {
                 gCpuStale = nowStale;
-                iceland_power_log("[thermal] CPU TSENS readings %s (%u samples)\n",
-                                  nowStale ? "stale (excluded)" : "fresh", checks);
+                iceland_power_log("[th] tsens %s (%u)\n", nowStale ? "stale" : "ok", checks);
             }
         }
     }
@@ -148,7 +147,7 @@ unsigned currentLevel() {
     if (level != gLevel) {
         if (gChanges++ < 100u) {
             auto abs10 = [](int32_t v) -> int { return (v < 0 ? -v : v) % 10; };
-            iceland_power_log("[thermal] pressure %u (%s) <- %u (d0=%d.%dC d1=%d.%dC gpu=%d.%dC batt=%d.%dC)\n",
+            iceland_power_log("[th] lvl=%u(%s)<-%u d0=%d.%d d1=%d.%d g=%d.%d b=%d.%d\n",
                               level, kLevelName[level], gLevel,
                               dieDeci[0] / 10, abs10(dieDeci[0]),
                               dieDeci[1] / 10, abs10(dieDeci[1]),
@@ -176,7 +175,7 @@ void applyLpm(bool on) {
     if (__atomic_exchange_n(&iceland_pm_lpm, next, __ATOMIC_ACQ_REL) == next) {
         return;
     }
-    iceland_power_log("[pm-lpm] Low Power Mode %s\n", on ? "ON (CPU/GPU power ceiling active)" : "OFF (full performance)");
+    iceland_power_log("[lpm] %u\n", next);
 }
 
 IOReturn onLpmSettingChanged(OSObject *, const OSSymbol *, OSObject *val, uintptr_t) {
@@ -197,9 +196,9 @@ void registerLpmController(IOPMrootDomain *root) {
     const OSSymbol *settings[2] = { sym, nullptr };
     const IOReturn ret = root->registerPMSettingController(settings, onLpmSettingChanged, nullptr, 0, &gLpmHandle);
     if (ret != kIOReturnSuccess || gLpmHandle == nullptr) {
-        iceland_power_log("[pm-lpm] registerPMSettingController(LowPowerMode) failed: 0x%x\n", (unsigned)ret);
+        iceland_power_log("[lpm] reg err 0x%x\n", (unsigned)ret);
     } else {
-        iceland_power_log("[pm-lpm] registered LowPowerMode PM setting controller\n");
+        iceland_power_log("[lpm] ready\n");
         if (OSObject *cur = root->copyPMSetting(sym)) {
             applyLpm(parseLpmValue(cur));
             cur->release();
@@ -246,7 +245,7 @@ void iopmPublishAction(thread_call_param_t, thread_call_param_t) {
         OSSafeReleaseNULL(sched);
     }
     if (gIopmPublishes++ < 40u) {
-        iceland_power_log("[thermal] IOPM Thermal_Level_Warning=%u CPU_Speed_Limit=%u%% (pub=%u/%u)\n",
+        iceland_power_log("[th] iopm w=%u pct=%u (%u/%u)\n",
                           safeWarn, pct, gIopmPubWarn, gIopmPubPct);
     }
 }
@@ -260,7 +259,7 @@ void registerIopmPublisher() {
     gSymLimits = OSSymbol::withCString(kIOPMCPUPowerLimitsKey);
     gIopmCall = thread_call_allocate(iopmPublishAction, nullptr);
     if (gSymWarn == nullptr || gSymLimits == nullptr || gIopmCall == nullptr) {
-        iceland_power_log("[thermal] IOPM publisher init failed\n");
+        iceland_power_log("[th] iopm err\n");
         return;
     }
     nanoseconds_to_absolutetime(NSEC_PER_SEC, &gIopmMinAbs);
@@ -320,7 +319,7 @@ public:
                 const uint32_t refused = ++gRefused;
                 IOLockUnlock(gLock);
                 if (refused <= 10u) {
-                    iceland_power_log("[thermal] refused open without %s (%u)\n", kEntitlement, refused);
+                    iceland_power_log("[th] noent #%u\n", refused);
                 }
             }
             return false;
@@ -342,7 +341,7 @@ public:
             IOLockUnlock(gLock);
         }
         if (opens <= 3u) {
-            iceland_power_log("[thermal] thermalmonitord connected (#%u): level %u (%s)\n", opens, lvl, kLevelName[lvl]);
+            iceland_power_log("[th] open #%u lvl=%u\n", opens, lvl);
         }
         return true;
     }
@@ -385,19 +384,19 @@ void publishSmcSensorDispatcher(IOService *platform) {
         const bool alreadyExists = (OSMetaClass::getMetaClassWithName(clsSym) != nullptr);
         clsSym->release();
         if (alreadyExists) {
-            iceland_power_log("[thermal] AppleSMCSensorDispatcher already registered; skipping\n");
+            iceland_power_log("[th] dup\n");
             return;
         }
     }
 
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (handle == nullptr) {
-        iceland_power_log("[thermal] preModLoad failed\n");
+        iceland_power_log("[th] pre err\n");
         return;
     }
     iceland_thermal_static_init();
     if (OSMetaClass::postModLoad(handle) != 0) {
-        iceland_power_log("[thermal] postModLoad failed\n");
+        iceland_power_log("[th] post err\n");
         return;
     }
 
@@ -406,14 +405,14 @@ void publishSmcSensorDispatcher(IOService *platform) {
     AppleSMCSensorDispatcher *service = OSTypeAlloc(AppleSMCSensorDispatcher);
     if (gLock == nullptr || service == nullptr || !service->init()) {
         OSSafeReleaseNULL(service);
-        iceland_power_log("[thermal] AppleSMCSensorDispatcher alloc/init failed\n");
+        iceland_power_log("[th] init err\n");
         return;
     }
     service->setProperty("IOUserClientClass", "AppleSMCSensorDispatcherUserClient");
     if (!service->attach(platform) || !service->start(platform)) {
         service->detach(platform);
         service->release();
-        iceland_power_log("[thermal] AppleSMCSensorDispatcher attach/start failed\n");
+        iceland_power_log("[th] start err\n");
         return;
     }
     service->registerService();
@@ -421,8 +420,7 @@ void publishSmcSensorDispatcher(IOService *platform) {
     IOLockLock(gLock);
     const unsigned level = currentLevel();
     IOLockUnlock(gLock);
-    iceland_power_log("[thermal] AppleSMCSensorDispatcher published (mTPL): level %u (%s); die 90/105/112C, shell 41/45/51C\n",
-                      level, kLevelName[level]);
+    iceland_power_log("[th] mTPL ready lvl=%u(%s)\n", level, kLevelName[level]);
     service->release();
 }
 

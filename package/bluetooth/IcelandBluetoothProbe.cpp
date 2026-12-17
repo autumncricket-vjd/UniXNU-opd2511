@@ -321,7 +321,7 @@ bool btLeTick(BtCtx *b) {
                 memcpy(pkt, dlc, sizeof(dlc));
                 pktLen = sizeof(dlc);
                 le.injLen++;
-                kind = "LE Data Length Change 27/328";
+                kind = "DLC";
             } else if (step == 2u && (s.flags & 2u) && !(s.flags & 8u)) {
                 const uint8_t phy[9] = {
                     0x04u, 0x3eu, 0x06u, 0x0cu, 0x00u,
@@ -330,7 +330,7 @@ bool btLeTick(BtCtx *b) {
                 memcpy(pkt, phy, sizeof(phy));
                 pktLen = sizeof(phy);
                 le.injPhy++;
-                kind = "LE PHY Update Complete 1M/1M";
+                kind = "PHY";
             } else {
                 continue;
             }
@@ -340,8 +340,7 @@ bool btLeTick(BtCtx *b) {
             b->rxLen = pktLen;
             b->rxSynthRem = pktLen;
             if (le.logged++ < 32u) {
-                iceland_power_log("iceland-bt: lerdy assist injected %s for handle 0x%03x (step %u)\n",
-                                  kind, h, step);
+                iceland_power_log("iceland-bt: lerdy %s h=0x%03x s=%u\n", kind, h, step);
             }
             return true;
         }
