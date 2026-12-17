@@ -29,7 +29,11 @@ void iceland_input_boost(uint32_t ms);
 void iceland_gpu_input_boost(uint32_t ms) __attribute__((weak_import));
 void iceland_gpu_activity_notify(uint32_t busyPct);
 int32_t iceland_soc_max_temp_deci(void);
+int32_t iceland_cpu_temp_deci(unsigned domain);
+uint32_t iceland_cpu_temp_checks(void);
 int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
+extern volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
+void iceland_thermal_update_iopm(uint32_t warn, uint32_t cpuSpeedPct) __attribute__((weak_import));
 void iceland_cpu_telemetry(uint32_t out[8]);
 // XNU kernel per-CPU load telemetry (statically linked into kernel, weak_import for safety).
 extern void *processor_array[] __attribute__((weak_import));
@@ -50,6 +54,7 @@ volatile uint32_t gCpuLiveMHz[2]      = { 0u, 0u };
 volatile uint32_t gCpuLiveMaxMHz[2]   = { 0u, 0u };
 volatile uint32_t gCpuLiveUtilPct[2]  = { 0u, 0u };
 volatile int32_t  gCpuLiveTempDeci[2] = { -1000, -1000 };
+volatile uint32_t gCpuTempChecks      = 0u;
 
 uint64_t nowNs() {
     uint64_t ns = 0;
@@ -362,6 +367,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
         const uint32_t inputFloor[2]    = { pctLvl(0, 68u), pctLvl(1, 52u) };
         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 48u) };
         const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 72u), pctLvl(1, 62u) };
+        const uint32_t lpmCapLvl[2]     = { pctLvl(0, 62u), pctLvl(1, 52u) }; // ~2.2 GHz on both clusters under Low Power Mode
         bool throttled[2] = { false, false };
         uint32_t downHold[2] = { 0, 0 };
         uint32_t lastUtil[2] = { 0, 0 };
@@ -505,6 +511,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 if (maxT > -1000) {
                     __atomic_store_n(&gSocMaxTempDeci, maxT, __ATOMIC_RELEASE);
                 }
+                __atomic_fetch_add(&gCpuTempChecks, 1u, __ATOMIC_RELEASE);
                 for (unsigned d = 0; d < scanDomains; ++d) {
                     if (!domTarget[d] || temp[d] <= -1000) continue;
                     uint32_t cap = thermalCap[d];
@@ -542,6 +549,18 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         }
                     }
                 }
+                if (&iceland_thermal_update_iopm != nullptr) {
+                    uint32_t warn = 0u;
+                    if (maxT >= 960 || battT >= 445) warn = 10u;
+                    else if (maxT >= kTooHotDeci || battT >= 425) warn = 5u;
+                    uint32_t minPct = 100u;
+                    for (unsigned d = 0; d < scanDomains; ++d) {
+                        if (!domTarget[d]) continue;
+                        uint32_t p = (thermalCap[d] * 100u + domTarget[d] / 2u) / domTarget[d];
+                        if (p < minPct) minPct = p;
+                    }
+                    iceland_thermal_update_iopm(warn, minPct);
+                }
                 if ((tNs - lastLogNs) >= 30000000000ULL) { // every 30 s
                     lastLogNs = tNs;
                     iceland_power_log("[cpufreq] live d0=%u/%uMHz(%u%%,%d.%dC) d1=%u/%uMHz(%u%%,%d.%dC) boost=%d%d%d\n",
@@ -554,22 +573,27 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
 
             // Compute per-cluster target OPP independently and apply via PDP fast-channel
+            const bool lpmActive = (!bootBoost && &iceland_pm_lpm != nullptr &&
+                                    __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
             for (unsigned d = 0; d < scanDomains; ++d) {
                 if (!domTarget[d]) continue;
+                uint32_t effCap = thermalCap[d];
+                if (lpmActive && lpmCapLvl[d] < effCap) effCap = lpmCapLvl[d];
                 uint32_t floor = idleLvl[d];
                 if (bootBoost) {
-                    floor = thermalCap[d];
+                    floor = effCap;
                 } else {
                     if (inputBoost && inputFloor[d] > floor) floor = inputFloor[d];
                     if (gpuLight && gpuLightFloor[d] > floor) floor = gpuLightFloor[d];
                     if (gpuHeavy && gpuHeavyFloor[d] > floor) floor = gpuHeavyFloor[d];
                 }
+                if (floor > effCap) floor = effCap;
 
                 uint32_t want = floor;
                 const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
                     if (curUtil >= 65u) {
-                        want = thermalCap[d];
+                        want = effCap;
                         downHold[d] = 0u;
                     } else if (curUtil >= 12u) {
                         // Target ~50% utilization with a responsive ramp base (~1.3-1.6 GHz) so UI/frame
@@ -578,15 +602,15 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         uint32_t base = (domCur[d] > rampBase) ? domCur[d] : rampBase;
                         uint32_t need = (base * curUtil + 49u) / 50u;
                         if (need < idleLvl[d]) need = idleLvl[d];
-                        if (need > thermalCap[d]) need = thermalCap[d];
+                        if (need > effCap) need = effCap;
                         if (need > want) want = need;
                     }
                 } else if (inputBoost || gpuLight || gpuHeavy) {
                     // Fallback if kernel telemetry symbol unavailable
-                    want = thermalCap[d];
+                    want = effCap;
                 }
 
-                if (want > thermalCap[d]) want = thermalCap[d];
+                if (want > effCap) want = effCap;
                 if (gpuHeavy && !bootBoost && __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_RELAXED) >= 850) {
                     const uint32_t gpuFirstCap = (d == 0u) ? 20u : 19u;
                     if (want > gpuFirstCap) want = gpuFirstCap;
@@ -620,6 +644,15 @@ void cpufreqWorker(void *arg, wait_result_t) {
 
 extern "C" int32_t iceland_soc_max_temp_deci(void) {
     return __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int32_t iceland_cpu_temp_deci(unsigned domain) {
+    if (domain >= 2u) return -1000;
+    return __atomic_load_n(&gCpuLiveTempDeci[domain], __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t iceland_cpu_temp_checks(void) {
+    return __atomic_load_n(&gCpuTempChecks, __ATOMIC_ACQUIRE);
 }
 
 extern "C" void iceland_cpu_telemetry(uint32_t out[8]) {

@@ -43,6 +43,8 @@ def build_power_objects(
     bootb_o = power_out / 'IcelandBootBSwitch.o'
     syscfg_o = power_out / 'IcelandSysCfg.o'
     syscfg_late = power_out / 'IcelandSysCfg.late.o'
+    thermal_o = power_out / 'IcelandThermalLevel.o'
+    thermal_late = power_out / 'IcelandThermalLevel.late.o'
 
     compile_cpp(power_dir / 'IcelandPlatformPower.cpp', plat_o, inc_flags)
     compile_cpp(power_dir / 'IcelandCpuFreqProbe.cpp', cpufreq_o, inc_flags)
@@ -56,6 +58,8 @@ def build_power_objects(
     compile_cpp(power_dir / 'IcelandSleep.cpp', sleep_o, inc_flags)
     compile_cpp(power_dir / 'IcelandSysCfg.cpp', syscfg_o, inc_flags)
     make_late(objcopy, syscfg_o, syscfg_late, 'IcelandSysCfg.cpp')
+    compile_cpp(power_dir / 'IcelandThermalLevel.cpp', thermal_o, inc_flags)
+    make_late(objcopy, thermal_o, thermal_late, 'IcelandThermalLevel.cpp')
 
     # IcelandBootBSwitch.c uses BSD devfs/cdevsw APIs -> compile with XNU's bsd/kern_exec.o.json recipe.
     bsd_recipe = tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_exec.o.json'
@@ -83,6 +87,6 @@ def build_power_objects(
             '-Wno-missing-designated-field-initializers', *inc_flags]
     run(cmd, cwd=bsd_rec['directory'])
 
-    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, bootb_o, syscfg_late]
-    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+BootBSwitch+SysCfg): {len(objs)} objects')
+    objs = [plat_o, cpufreq_o, batt_late, btn_o, wcn_o, bl_late, svooc_o, sleep_o, bootb_o, syscfg_late, thermal_late]
+    print(f'SUCCESS IcelandPower (PSCI+SCMI-CpuFreq+SOCCP-Battery+SPMI-Buttons+WCN-Pwr+KTZ8869-BL+SC8547D-SVOOC+Sleep+BootBSwitch+SysCfg+ThermalLPM): {len(objs)} objects')
     return objs

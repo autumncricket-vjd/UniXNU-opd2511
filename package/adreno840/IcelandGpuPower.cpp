@@ -915,6 +915,7 @@ static uint32_t gpuDcvsLevelFor(uint64_t hz, uint32_t top) {
 extern "C" void iceland_gpu_activity_notify(uint32_t busyPct) __attribute__((weak_import));
 extern "C" int32_t iceland_soc_max_temp_deci(void) __attribute__((weak_import));
 extern "C" int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
+extern "C" volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
 static void gpuDcvsThread(void *, wait_result_t) {
     uint32_t topMax = IHF_GPU_LEVELS - 1, arg = 0, minLevel = 1;
     if (PE_parse_boot_argn("iceland-gpu-dcvs-max", &arg, sizeof arg) && arg >= 1 && arg < IHF_GPU_LEVELS) topMax = arg;
@@ -1100,7 +1101,10 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 }
             }
         }
-        const uint32_t top = (thermalTop < topMax) ? thermalTop : topMax;
+        const bool lpmOn = (&iceland_pm_lpm != nullptr) &&
+                           (__atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
+        uint32_t top = (thermalTop < topMax) ? thermalTop : topMax;
+        if (lpmOn && uiFloorLvl < top) top = uiFloorLvl;
         const bool inputActive = (t < __atomic_load_n(&gGpuInputBoostUntil, __ATOMIC_ACQUIRE));
         const bool uiActive = inputActive || uiBurstActive;
         uint32_t floor = minLevel;
@@ -1136,8 +1140,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
         const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
         uint32_t minBw = 3u;
         if (lastGpuT < 960 && lastBattT < 445) {
-            if (smoothBusy >= 35u || cur >= 15u) minBw = 11u;       // 20.8 GB/s full LPDDR5X for heavy 3D / heavy blur
-            else if (uiActive) minBw = 9u;                          // 16.5 GB/s eliminates 3392x2400@120Hz Liquid Glass drag stutter
+            if (!lpmOn && (smoothBusy >= 35u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for heavy 3D / heavy blur
+            else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s smooth 120Hz Liquid Glass / LPM cap
         }
         if (want != cur || bootBwExpired || minBw != prevMinBw) {
             if (gpuDcvsVote(want, minBw)) {

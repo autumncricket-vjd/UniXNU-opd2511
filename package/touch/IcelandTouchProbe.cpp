@@ -15,6 +15,7 @@ extern "C" {
 #include "GeniSpi.h"
 #include "IcelandTouchBoard.h"
 #include "IcelandNvtProtocol.h"
+#include "IcelandTouchNoise.h"
 
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_input_boost(uint32_t ms) __attribute__((weak_import));
@@ -347,11 +348,18 @@ void touchWorker(void *arg, wait_result_t) {
           infoRc, info.fw_ver, info.fw_type, info.fw_eventbuf_prot, info.pid,
           info.abs_x_max, info.abs_y_max, info.x_num, info.y_num);
 
-    // Coordinate poll loop (GPIO 158 falling/low-active IRQ poll at 8ms / 120 Hz)
+    // Coordinate poll loop (GPIO 158 falling/low-active IRQ poll at 5 ms active / 25 ms idle)
     unsigned rotMode = 1u;  // Default: Android ROTATION_90 (90 deg CCW -> 3392x2400 landscape, USB-C right)
     unsigned flipMask = 0u;
+    unsigned noiseFilterOn = 1u; // Charging common-mode anti-noise filter (default ON; icetouch_noise=0 disables)
     (void)PE_parse_boot_argn("touch-rot", &rotMode, sizeof rotMode);
     (void)PE_parse_boot_argn("touch-flip", &flipMask, sizeof flipMask);
+    (void)PE_parse_boot_argn("icetouch_noise", &noiseFilterOn, sizeof noiseFilterOn);
+    auto touchNowMs = []() -> uint64_t {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+        return ns / 1000000ULL;
+    };
 
     auto recoverTouch = [&](const char *why, bool forceReload) -> bool {
         // 1. Re-assert QUP4 GCC clock votes and wait for CBCR halts to clear.
@@ -404,8 +412,10 @@ void touchWorker(void *arg, wait_result_t) {
 
     uint8_t raw[NVT_COORD_BUF_LEN];
     struct nvt_finger fingers[NVT_MAX_FINGERS];
+    struct iceland_tnoise tnoise;
+    iceland_tnoise_reset(&tnoise);
     unsigned prevCount = 0;
-    uint32_t totalPolls = 0, totalEvents = 0, readErrs = 0, consecErrs = 0, wakeEvents = 8u;
+    uint32_t totalPolls = 0, totalEvents = 0, readErrs = 0, consecErrs = 0, wakeEvents = 8u, noiseLogged = 0u;
     __atomic_store_n(&gTouchWorkerReady, 1u, __ATOMIC_RELEASE);
     for (;;) {
         if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE) != 0u) {
@@ -413,6 +423,7 @@ void touchWorker(void *arg, wait_result_t) {
                 publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);
                 prevCount = 0u;
             }
+            iceland_tnoise_reset(&tnoise);
             __atomic_store_n(&gTouchPaused, 1u, __ATOMIC_RELEASE);
             while (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE) != 0u) {
                 IOSleep(25);
@@ -424,6 +435,7 @@ void touchWorker(void *arg, wait_result_t) {
                 if (recoverTouch("wake", true)) break;
                 IOSleep(150);
             }
+            iceland_tnoise_reset(&tnoise);
             consecErrs = 0u;
             wakeEvents = 0u;
             continue;
@@ -435,7 +447,31 @@ void touchWorker(void *arg, wait_result_t) {
         int rrc = nvt_read_coords_nt36536(&s->chip, fingers, &cnt, raw);
         if (rrc == 0) {
             consecErrs = 0u;
-            if (cnt > 0u || prevCount > 0u) {
+            enum iceland_tnoise_action noiseAct = ICELAND_TNOISE_PASS;
+            if (noiseFilterOn != 0u) {
+                struct iceland_tnoise_pt pts[NVT_MAX_FINGERS];
+                const unsigned npts = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
+                for (unsigned i = 0u; i < npts; ++i) {
+                    pts[i].id = fingers[i].id;
+                    pts[i].x = fingers[i].x;
+                    pts[i].y = fingers[i].y;
+                }
+                noiseAct = iceland_tnoise_frame(&tnoise, touchNowMs(), pts, npts);
+            }
+            if (noiseAct != ICELAND_TNOISE_PASS) {
+                const uint32_t totalDrops = tnoise.drops_flood + tnoise.drops_cool + tnoise.drops_jump;
+                if (noiseLogged < 8u || (totalDrops % 100u) == 0u) {
+                    ++noiseLogged;
+                    iceland_power_log("iceland-touch: noise-filter %s (cnt=%u flood=%u cool=%u jump=%u)\n",
+                                      noiseAct == ICELAND_TNOISE_LIFT ? "LIFT" : "DROP",
+                                      cnt, tnoise.drops_flood, tnoise.drops_cool, tnoise.drops_jump);
+                }
+                if (noiseAct == ICELAND_TNOISE_LIFT && prevCount > 0u) {
+                    publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);
+                    prevCount = 0u;
+                }
+                cnt = 0u;
+            } else if (cnt > 0u || prevCount > 0u) {
                 uint32_t hx = 0, hy = 0;
                 if (cnt > 0u && &iceland_input_boost) iceland_input_boost(260u);
                 publishFingers(fingers, cnt, rotMode, flipMask, &hx, &hy);

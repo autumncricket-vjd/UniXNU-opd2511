@@ -124,6 +124,35 @@ uint64_t nowMs() {
     return ns / 1000000ULL;
 }
 
+struct BtLeLink {
+    uint32_t h1;      // (handle & 0xfff) + 1; 0 = free slot
+    uint64_t featMs;  // timestamp when LE Read Remote Features Complete arrived
+    uint8_t  flags;   // bit0=DLE, bit1=2M, bit2=real DLC seen, bit3=real PHY seen, bit4=host GATT/SMP started
+    uint8_t  step;    // 0..3 assist steps completed
+};
+
+struct BtH4Parser {
+    uint8_t  state;   // 0=idle(boundary), 1=reading header, 2=reading body
+    uint8_t  type;
+    uint8_t  hdrNeed;
+    uint8_t  hdrGot;
+    uint8_t  hdr[4];
+    uint32_t bodyRem;
+    uint32_t bodyGot;
+    uint8_t  buf[264]; // full HCI event payload or prefix of ACL/CMD packet
+};
+
+struct BtLeAssist {
+    static constexpr uint32_t kMaxLinks = 8u;
+    bool       enabled;
+    BtLeLink   links[kMaxLinks];
+    BtH4Parser rxH4;
+    BtH4Parser txH4;
+    uint32_t   injLen;
+    uint32_t   injPhy;
+    uint32_t   logged;
+};
+
 struct BtCtx {
     Region gccVote, gccHalt, gccS5, tlmmPins, qup3, se;
     IOService *radio;
@@ -141,12 +170,184 @@ struct BtCtx {
     // Software RX staging ring so TX never starves RX and qbt_transport_receive() backpressure never drops bytes
     static constexpr uint32_t kRxRingCap = 32768u;
     uint8_t rxRing[kRxRingCap];
-    uint32_t rxHead, rxLen, rxMaxLen;
+    uint32_t rxHead, rxLen, rxMaxLen, rxSynthRem;
     uint64_t rxBackp, lineErrs;
     bool rtsPaused;
+    BtLeAssist le;
 };
 
 BtCtx *gBt = nullptr;
+
+BtLeLink *btLeFind(BtLeAssist &le, uint32_t h1) {
+    for (uint32_t i = 0u; i < BtLeAssist::kMaxLinks; ++i) {
+        if (le.links[i].h1 == h1) return &le.links[i];
+    }
+    return nullptr;
+}
+
+void btLeResetLinks(BtLeAssist &le) {
+    memset(le.links, 0, sizeof(le.links));
+}
+
+// Observe a complete controller->host HCI Event (without H4 0x04 byte): [evtCode, plen, params...]
+void btLeOnRxEvent(BtLeAssist &le, const uint8_t *ev, uint32_t len) {
+    if (!le.enabled || len < 2u || (uint32_t)ev[1] + 2u != len) return;
+    if (ev[0] == 0x05u && len >= 6u) { // Disconnection Complete: status, handleLo, handleHi, reason
+        if (ev[2] == 0u) {
+            const uint32_t h1 = (((uint32_t)ev[3] | ((uint32_t)ev[4] << 8)) & 0xfffu) + 1u;
+            if (BtLeLink *s = btLeFind(le, h1)) memset(s, 0, sizeof(*s));
+        }
+        return;
+    }
+    if (ev[0] != 0x3eu || len < 3u) return; // LE Meta Event only
+    const uint8_t sub = ev[2];
+    if ((sub == 0x01u || sub == 0x0au || sub == 0x29u) && len >= 6u) { // LE (Enhanced) Connection Complete
+        if (ev[3] != 0u) return;
+        const uint32_t h1 = (((uint32_t)ev[4] | ((uint32_t)ev[5] << 8)) & 0xfffu) + 1u;
+        BtLeLink *s = btLeFind(le, h1);
+        if (!s) s = btLeFind(le, 0u);
+        if (!s) return;
+        memset(s, 0, sizeof(*s));
+        s->h1 = h1;
+    } else if (sub == 0x04u && len >= 14u) { // LE Read Remote Features Complete
+        if (ev[3] != 0u) return;
+        const uint32_t h1 = (((uint32_t)ev[4] | ((uint32_t)ev[5] << 8)) & 0xfffu) + 1u;
+        BtLeLink *s = btLeFind(le, h1);
+        if (!s || s->featMs != 0ULL) return;
+        const uint64_t t = nowMs();
+        s->featMs = t ? t : 1ULL;
+        s->flags |= ((ev[6] & 0x20u) ? 1u : 0u) | ((ev[7] & 0x01u) ? 2u : 0u); // bit5=DLE, bit8=LE 2M PHY
+    } else if (sub == 0x07u && len >= 5u) { // LE Data Length Change
+        const uint32_t h1 = (((uint32_t)ev[3] | ((uint32_t)ev[4] << 8)) & 0xfffu) + 1u;
+        if (BtLeLink *s = btLeFind(le, h1)) s->flags |= 4u;
+    } else if (sub == 0x0cu && len >= 6u) { // LE PHY Update Complete
+        const uint32_t h1 = (((uint32_t)ev[4] | ((uint32_t)ev[5] << 8)) & 0xfffu) + 1u;
+        if (BtLeLink *s = btLeFind(le, h1)) s->flags |= 8u;
+    }
+}
+
+// Observe a host->controller ACL packet (without H4 0x02 byte): first 9 bytes + total length
+void btLeOnTxAcl(BtLeAssist &le, const uint8_t *acl, uint32_t totalLen) {
+    if (!le.enabled || totalLen < 9u) return;
+    const uint32_t aclLen = (uint32_t)acl[2] | ((uint32_t)acl[3] << 8);
+    const uint32_t l2Len  = (uint32_t)acl[4] | ((uint32_t)acl[5] << 8);
+    if (aclLen != totalLen - 4u || l2Len < totalLen - 8u) return;
+    const uint32_t hf = (uint32_t)acl[0] | ((uint32_t)acl[1] << 8);
+    if (((hf >> 12) & 3u) == 1u) return; // continuing L2CAP fragment
+    BtLeLink *s = btLeFind(le, (hf & 0xfffu) + 1u);
+    if (!s || (s->flags & 16u)) return;
+    const uint32_t cid = (uint32_t)acl[6] | ((uint32_t)acl[7] << 8);
+    const uint8_t op = acl[8];
+    if ((cid == 4u && op >= 0x02u && op <= 0x12u && !(op & 1u)) || (cid == 6u && op == 0x01u)) {
+        s->flags |= 16u; // host started GATT (ATT client request) or SMP Pairing Request
+    }
+}
+
+void btH4Feed(BtH4Parser &p, BtLeAssist &le, bool isRx, const uint8_t *data, uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint8_t ch = data[i];
+        if (p.state == 0u) {
+            if (ch == 0x01u)      { p.type = ch; p.hdrNeed = 3u; }
+            else if (ch == 0x02u) { p.type = ch; p.hdrNeed = 4u; }
+            else if (ch == 0x03u) { p.type = ch; p.hdrNeed = 3u; }
+            else if (ch == 0x04u) { p.type = ch; p.hdrNeed = 2u; }
+            else if (ch == 0x05u) { p.type = ch; p.hdrNeed = 4u; }
+            else continue; // 1-byte QCA IBS or idle padding stays on packet boundary
+            p.hdrGot = 0u;
+            p.bodyGot = 0u;
+            p.bodyRem = 0u;
+            p.state = 1u;
+            continue;
+        }
+        if (p.state == 1u) {
+            p.hdr[p.hdrGot++] = ch;
+            if (p.hdrGot < p.hdrNeed) continue;
+            if (p.type == 0x04u)      p.bodyRem = p.hdr[1];
+            else if (p.type == 0x01u) p.bodyRem = p.hdr[2];
+            else if (p.type == 0x03u) p.bodyRem = p.hdr[2];
+            else if (p.type == 0x02u) p.bodyRem = (uint32_t)p.hdr[2] | ((uint32_t)p.hdr[3] << 8);
+            else                      p.bodyRem = (uint32_t)p.hdr[2] | (((uint32_t)p.hdr[3] & 0x3fu) << 8);
+            memcpy(p.buf, p.hdr, p.hdrNeed);
+            p.bodyGot = 0u;
+            if (p.bodyRem == 0u) {
+                if (isRx && p.type == 0x04u) {
+                    btLeOnRxEvent(le, p.buf, p.hdrNeed);
+                } else if (!isRx && p.type == 0x01u && p.hdr[0] == 0x03u && p.hdr[1] == 0x0cu) {
+                    btLeResetLinks(le); // HCI_Reset clears all links
+                }
+                p.state = 0u;
+            } else {
+                p.state = 2u;
+            }
+            continue;
+        }
+        // state == 2: reading payload bytes
+        const uint32_t pos = p.hdrNeed + p.bodyGot;
+        if (pos < sizeof(p.buf)) p.buf[pos] = ch;
+        p.bodyGot++;
+        if (p.bodyGot >= p.bodyRem) {
+            const uint32_t total = p.hdrNeed + p.bodyGot;
+            if (isRx && p.type == 0x04u && total <= sizeof(p.buf)) {
+                btLeOnRxEvent(le, p.buf, total);
+            } else if (!isRx && p.type == 0x02u) {
+                btLeOnTxAcl(le, p.buf, total);
+            }
+            p.state = 0u;
+        }
+    }
+}
+
+// Inject a synthetic LE Data Length Change (27/328) or LE PHY Update Complete (1M/1M) at an exact H4 boundary
+// if bluetoothd stalled after LE Read Remote Features without starting GATT/SMP.
+bool btLeTick(BtCtx *b) {
+    BtLeAssist &le = b->le;
+    if (!le.enabled || b->rxLen != 0u || le.rxH4.state != 0u || !qbt_transport_active()) return false;
+    const uint64_t now = nowMs();
+    for (uint32_t i = 0u; i < BtLeAssist::kMaxLinks; ++i) {
+        BtLeLink &s = le.links[i];
+        if (s.h1 == 0u || s.featMs == 0ULL || (s.flags & 16u)) continue;
+        const uint32_t h = s.h1 - 1u;
+        while (s.step < 3u && now >= s.featMs && (now - s.featMs) >= 750ULL * (uint64_t)(s.step + 1u)) {
+            const uint8_t step = ++s.step;
+            uint8_t pkt[14];
+            uint32_t pktLen = 0u;
+            const char *kind = nullptr;
+            if ((step == 1u || step == 3u) && (s.flags & 1u) && !(s.flags & 4u)) {
+                const uint8_t dlc[14] = {
+                    0x04u, 0x3eu, 0x0bu, 0x07u,
+                    (uint8_t)h, (uint8_t)(h >> 8),
+                    27u, 0u, 0x48u, 0x01u, 27u, 0u, 0x48u, 0x01u
+                };
+                memcpy(pkt, dlc, sizeof(dlc));
+                pktLen = sizeof(dlc);
+                le.injLen++;
+                kind = "LE Data Length Change 27/328";
+            } else if (step == 2u && (s.flags & 2u) && !(s.flags & 8u)) {
+                const uint8_t phy[9] = {
+                    0x04u, 0x3eu, 0x06u, 0x0cu, 0x00u,
+                    (uint8_t)h, (uint8_t)(h >> 8), 0x01u, 0x01u
+                };
+                memcpy(pkt, phy, sizeof(phy));
+                pktLen = sizeof(phy);
+                le.injPhy++;
+                kind = "LE PHY Update Complete 1M/1M";
+            } else {
+                continue;
+            }
+            // Enqueue into the empty rxRing at an exact H4 packet boundary.
+            b->rxHead = 0u;
+            memcpy(b->rxRing, pkt, pktLen);
+            b->rxLen = pktLen;
+            b->rxSynthRem = pktLen;
+            if (le.logged++ < 32u) {
+                iceland_power_log("iceland-bt: lerdy assist injected %s for handle 0x%03x (step %u)\n",
+                                  kind, h, step);
+            }
+            return true;
+        }
+    }
+    return false;
+}
 
 void btOnWake(void *ctx) {
     BtCtx *b = static_cast<BtCtx *>(ctx);
@@ -578,6 +779,9 @@ void btWorker(void *arg, wait_result_t) {
     memset(b, 0, sizeof(*b));
     b->activeBaud = 115200u;
     b->oversampling = 16u;
+    unsigned lerdy = 1u;
+    (void)PE_parse_boot_argn("icebt_lerdy", &lerdy, sizeof(lerdy));
+    b->le.enabled = (lerdy != 0u);
     gBt = b;
 
     // 1. Register /dev/cu.BLTH BSD TTY front-end AND publish early /arm-io/bluetooth before launchd starts
@@ -932,12 +1136,16 @@ void btWorker(void *arg, wait_result_t) {
         const int pr = __atomic_exchange_n(&b->powerReq, 0, __ATOMIC_ACQ_REL);
         if (pr != 0) {
             iceland_power_log("iceland-bt: BlueTool powerReq=%d fwLoaded=%d baud=%u\n", pr, b->fwLoaded ? 1 : 0, b->activeBaud);
+            btLeResetLinks(b->le);
             qbt_transport_power_result(pr > 0, 0, "wcn786x-brhbtfw20", b->activeBaud);
         }
         bool activeWork = false;
         if (b->uartReady) {
             // 1. Drain hardware RX FIFO into our 32 KiB software staging ring
             if (uartRxDrainToRing(b) > 0u) activeWork = true;
+
+            // 1b. Inject pending LE link-ready assist event at an exact H4 packet boundary when idle
+            if (b->rxLen == 0u && btLeTick(b)) activeWork = true;
 
             // 2. Deliver staged RX bytes to /dev/cu.BLTH without discarding unaccepted bytes
             while (b->rxLen > 0u) {
@@ -947,6 +1155,13 @@ void btWorker(void *arg, wait_result_t) {
                 if (taken == 0u) {
                     b->rxBackp++;
                     break;
+                }
+                if (b->rxSynthRem >= taken) {
+                    b->rxSynthRem -= taken;
+                } else {
+                    const uint32_t realOff = b->rxSynthRem;
+                    b->rxSynthRem = 0u;
+                    btH4Feed(b->le.rxH4, b->le, true, b->rxRing + b->rxHead + realOff, taken - realOff);
                 }
                 b->rxHead = (b->rxHead + taken) % BtCtx::kRxRingCap;
                 b->rxLen -= taken;
@@ -961,6 +1176,7 @@ void btWorker(void *arg, wait_result_t) {
             // 3. Transmit pending HCI commands/ACL/A2DP frames (up to 1024 B per transfer, draining RX concurrently)
             const uint32_t txN = qbt_transport_tx_take(txBuf, sizeof(txBuf));
             if (txN > 0u) {
+                btH4Feed(b->le.txH4, b->le, false, txBuf, txN);
                 (void)uartTxBytes(b->se.va, txBuf, txN, b);
                 txTotal += txN;
                 activeWork = true;
@@ -968,11 +1184,12 @@ void btWorker(void *arg, wait_result_t) {
         }
         if (nowMs() - lastStatMs >= 30000ULL) {
             lastStatMs = nowMs();
-            iceland_power_log("iceland-bt: H4 bridge active=%d fw=%d baud=%u irq=%d(%llu) tx=%llu rx=%llu rxQ=%u(max=%u) bp=%llu err=%llu\n",
+            iceland_power_log("iceland-bt: H4 bridge active=%d fw=%d baud=%u irq=%d(%llu) tx=%llu rx=%llu rxQ=%u(max=%u) bp=%llu err=%llu lerdy=(%u/%u)\n",
                               qbt_transport_active() ? 1 : 0, b->fwLoaded ? 1 : 0, b->activeBaud,
                               b->irqAttached ? 1 : 0, (unsigned long long)b->irqCount,
                               (unsigned long long)txTotal, (unsigned long long)rxTotal,
-                              b->rxLen, b->rxMaxLen, (unsigned long long)b->rxBackp, (unsigned long long)b->lineErrs);
+                              b->rxLen, b->rxMaxLen, (unsigned long long)b->rxBackp, (unsigned long long)b->lineErrs,
+                              b->le.injLen, b->le.injPhy);
         }
         if (!activeWork) {
             if (b->uartReady && b->irqAttached && !b->rtsPaused && b->rxLen == 0u) {
