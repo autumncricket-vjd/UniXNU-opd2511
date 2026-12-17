@@ -53,10 +53,8 @@ archives = [
 
 [kernel.prelink]
 # Exclude stock AppleCredentialManager.kext so MinimalAppleACM (package/acm, boot-arg acm=3) owns the class without OSMetaClass clash.
-# Include AppleTopCaseDriverV2 so its "Mac MTP MT - TopCase - MTP" personality matches IcelandMtpDevice for 2+ finger trackpad gestures.
 extra_args = [
   "--root", "!com.apple.driver.AppleCredentialManager",
-  "--root", "com.apple.driver.AppleTopCaseDriverV2",
 ]
 
 [device_tree]

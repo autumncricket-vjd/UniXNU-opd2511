@@ -111,9 +111,7 @@ def build_touch_objects(
         '-Wno-deprecated-enum-enum-conversion',
     )
     hid_obj = touch_out / 'NativeHidInput.o'
-    mtp_obj = touch_out / 'IcelandMtpDevice.o'
     compile_cpp(sheng_hid, hid_obj, hid_cflags)
-    compile_cpp(touch_dir / 'IcelandMtpDevice.cpp', mtp_obj, hid_cflags)
 
     hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
     by_div = {}
@@ -122,7 +120,7 @@ def build_touch_objects(
     slot_of = {}
     all_vtables = []
     all_undef = set()
-    for obj_p in (hid_obj, mtp_obj):
+    for obj_p in (hid_obj,):
         raw = obj_p.read_bytes()
         found = object_symbols(raw)
         vtables = [n for n, _, k in found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -163,12 +161,10 @@ def build_touch_objects(
     assemble(touch_out / 'hid-bindings.S', touch_out / 'hid-bindings.o')
     assemble(touch_out / 'hid-addresses.S', touch_out / 'hid-addresses.o')
     hid_late = touch_out / 'NativeHidInput.late.o'
-    mtp_late = touch_out / 'IcelandMtpDevice.late.o'
     make_late(objcopy, hid_obj, hid_late, 'NativeHidInput.cpp')
-    make_late(objcopy, mtp_obj, mtp_late, 'IcelandMtpDevice.cpp')
 
-    print(f'SUCCESS IcelandTouch+IOHIDDevice+MTP (26C5035r): {len(all_vtables)} HID vtables, {len(hid_bindings)} IOHIDDevice bindings, NT36536 FW {len(fw_data)} B')
+    print(f'SUCCESS IcelandTouch+IOHIDDevice (26C5035r): {len(all_vtables)} HID vtables, {len(hid_bindings)} IOHIDDevice bindings, NT36536 FW {len(fw_data)} B')
     return [
         fw_o, geni_o, nvt_o, probe_o,
-        hid_late, mtp_late, touch_out / 'hid-bindings.o', touch_out / 'hid-addresses.o', hid_probe_o,
+        hid_late, touch_out / 'hid-bindings.o', touch_out / 'hid-addresses.o', hid_probe_o,
     ]
