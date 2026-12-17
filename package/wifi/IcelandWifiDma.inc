@@ -49,7 +49,7 @@ bool wifiArenaInit() {
 }
 
 void *wifiArenaAlloc(size_t n, uint64_t *bus) {
-    // Match Linux dma_alloc_coherent & verified hakios_iceland_ath12k.c (46cn4f):
+    // Match Linux dma_alloc_coherent:
     // always page-align (4096 B minimum) so DP SPT pages and rings never share a 4 KiB page.
     n = (n + 4095u) & ~static_cast<size_t>(4095u);
     uint32_t align = 4096u;

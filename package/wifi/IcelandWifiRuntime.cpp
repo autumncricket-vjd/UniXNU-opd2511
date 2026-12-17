@@ -43,6 +43,7 @@ extern volatile int native_gpu_addon_stage;
 volatile uint32_t native_wifi_stats[29] = {};
 void iceland_wifi_probe(void);
 void iceland_wifi_pcie_quiesce(void);
+void iceland_wifi_runtime_wake(void);
 int iceland_peach_cold_reset_retrain(void);
 }
 
@@ -148,10 +149,23 @@ void pPoll() {
     nw_wifi_poll();
 }
 
+bool hasSubstr(const char *s, const char *w) {
+    for (; *s; ++s) {
+        const char *a = s, *b = w;
+        while (*a && *b && *a == *b) { ++a; ++b; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
 void pLog(int level, const char *line) {
     if (!line || !line[0]) return;
     static uint32_t nLog = 0;
-    if (level <= 4 || (level <= 6 && nLog < 240u)) {
+    const bool important = (level <= 4) ||
+                           (level <= 6 && (hasSubstr(line, "peach ") || hasSubstr(line, "wifi-net: join") ||
+                                           hasSubstr(line, "wifi-net: link") || hasSubstr(line, "wifi-net: dhcp") ||
+                                           hasSubstr(line, "wifi: triggering")));
+    if (important || (level <= 6 && nLog < 240u)) {
         iceland_power_log("ath12k[%d]: %s\n", level, line);
         nLog++;
     }
@@ -547,6 +561,27 @@ extern "C" void sheng_wifi_wake(void) {
     thread_wakeup(event_t(&gMsiWake));
 }
 
+extern "C" void iceland_wifi_runtime_wake(void) {
+    if (__atomic_load_n(&gWifiInReset, __ATOMIC_ACQUIRE)) return;
+    uint32_t st = 0u, ee = 99u, mhistat = 0u;
+    if (gHw.dmCore.va && gMsiAttached) {
+        st = rd32(gHw.dmCore.va, kMsiStatus0);
+        if (st) wr32(gHw.dmCore.va, kMsiStatus0, st);
+        wr32(gHw.dmCore.va, kMsiMask0, 0u);
+        wr32(gHw.dmCore.va, kMsiEnable0, 0xffffffffu);
+        __atomic_fetch_or(&gMsiPending, st | 0xffffu, __ATOMIC_RELEASE);
+    }
+    if (gHw.bar0.va && pcieLinkIsUp()) {
+        uint32_t bhiOff = rd32(gHw.bar0.va, 0x28u);
+        if (bhiOff >= gHw.bar0Size - 0x40u) bhiOff = 0x100u;
+        ee = rd32(gHw.bar0.va, bhiOff + 0x28u);
+        mhistat = rd32(gHw.bar0.va, 0x48u);
+    }
+    iceland_power_log("iceland-wifi: wake MSI refresh st=0x%x attached=%u ee=%u mhistat=0x%08x\n",
+                      st, gMsiAttached ? 1u : 0u, ee, mhistat);
+    sheng_wifi_wake();
+}
+
 extern "C" int boot_kthread_report(const char *, char *out, unsigned size) {
     if (out && size) out[0] = '\0';
     return 0;
@@ -558,7 +593,7 @@ extern "C" unsigned boot_cpu_kick(char *out, unsigned size) {
 }
 
 extern "C" int iceland_peach_cold_reset_retrain(void) {
-    return -19;
+    return wifiPcieColdResetRetrain();
 }
 
 extern "C" void iceland_wifi_pcie_quiesce(void) {

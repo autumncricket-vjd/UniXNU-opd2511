@@ -18,6 +18,8 @@ extern "C" {
 
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_input_boost(uint32_t ms) __attribute__((weak_import));
+void iceland_touch_sleep(bool asleep);
+extern volatile int native_hid_input_results[8] __attribute__((weak_import));
 extern const uint8_t iceland_touch_fw[];
 extern const uint32_t iceland_touch_fw_size;
 
@@ -38,6 +40,10 @@ void native_touch_set_sink(void (*fn)(void *), void *ctx) {
 }
 
 namespace {
+volatile uint32_t gTouchWorkerReady = 0u;
+volatile uint32_t gTouchAsleep = 0u;
+volatile uint32_t gTouchPaused = 0u;
+
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 
 bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
@@ -300,43 +306,152 @@ void touchWorker(void *arg, wait_result_t) {
     (void)PE_parse_boot_argn("touch-rot", &rotMode, sizeof rotMode);
     (void)PE_parse_boot_argn("touch-flip", &flipMask, sizeof flipMask);
 
+    auto recoverTouch = [&](const char *why, bool forceReload) -> bool {
+        // 1. Re-assert QUP4 GCC clock votes and wait for CBCR halts to clear.
+        wr32(s->gccVote.va, voteOff, rd32(s->gccVote.va, voteOff) | TB_VOTE_ALL);
+        bool okClk = false;
+        for (unsigned t = 0; t < 200u; ++t) {
+            bool off = (rd32(s->gccS0.va, s0HaltOff) & TB_CBCR_CLK_OFF) != 0;
+            for (unsigned i = 0; i < 4u; ++i)
+                if (rd32(s->gccHalt.va, halts[i]) & TB_CBCR_CLK_OFF) off = true;
+            if (!off) { okClk = true; break; }
+            geniDelayUs(nullptr, 20);
+        }
+        // 2. Re-apply TLMM GPIO 48..51 (QUP4 SE0 + EGPIO_ENABLE) and IRQ GPIO 158.
+        for (unsigned g = 0; g < 4u; ++g) {
+            const uint32_t cur = rd32(s->tlmmSpi.va, g * TB_GPIO_STRIDE);
+            uint32_t cfg = tb_pin_cfg(TB_FUNC_QUP4_SE0, TB_DRIVE_6MA);
+            if (cur & (1u << 11)) cfg |= (1u << 12);
+            wr32(s->tlmmSpi.va, g * TB_GPIO_STRIDE, cfg);
+        }
+        wr32(s->tlmmIrq.va, 0, tb_pin_cfg(0u, 0u));
+        // 3. Re-initialize GENI SPI engine and clock divider.
+        int r = okClk ? geni_spi_init(&s->spi) : -1;
+        if (!r) r = geni_spi_setup(&s->spi, TB_SPI_MODE, 0u);
+        if (!r) r = geni_spi_set_clock(&s->spi, idHz, (unsigned)s->clk.sclk_hz, s->clk.level);
+        if (r != 0) {
+            iceland_power_log("iceland-touch: %s GENI reinit failed (clk=%u rc=%d)\n", why, okClk ? 1u : 0u, r);
+            return false;
+        }
+        // 4. Probe pre-reload NT36536 FW liveness for diagnostics.
+        struct nvt_fw_info pre = {};
+        int preRc = nvt_get_fw_info_nt36536(&s->chip, &pre);
+        const bool alive = (preRc == 0 && pre.pid != 0u && pre.pid != 0xffffu &&
+                            (info.pid == 0u || (pre.pid == info.pid && pre.fw_ver == info.fw_ver)));
+        if (!forceReload && alive) {
+            info = pre;
+            iceland_power_log("iceland-touch: %s OK (FW alive PID=0x%04x ver=0x%02x)\n", why, pre.pid, pre.fw_ver);
+            return true;
+        }
+        // 5. On deep-sleep wake (or dead FW), perform full bootloader reset + SRAM host download
+        //    so the no-flash NT36536 MCU always resumes cleanly in active scan mode.
+        struct nvt_fw_info wi = {};
+        int idRc = nvt_identify_nt36536(&s->chip);
+        int dlRc = (idRc == 0) ? nvt_download_firmware_nt36536(&s->chip, &fw) : idRc;
+        int fiRc = (dlRc == 0) ? nvt_get_fw_info_nt36536(&s->chip, &wi) : dlRc;
+        if (fiRc == 0 && wi.pid != 0u && wi.pid != 0xffffu) info = wi;
+        iceland_power_log("iceland-touch: %s FW reload pre=(rc=%d pid=0x%04x ver=0x%02x) id=%d dl=%d info=%d PID=0x%04x ver=0x%02x\n",
+                          why, preRc, pre.pid, pre.fw_ver, idRc, dlRc, fiRc, wi.pid, wi.fw_ver);
+        return dlRc == 0;
+    };
+
     uint8_t raw[NVT_COORD_BUF_LEN];
     struct nvt_finger fingers[NVT_MAX_FINGERS];
     unsigned prevCount = 0;
-    uint32_t totalPolls = 0, totalEvents = 0, readErrs = 0;
+    uint32_t totalPolls = 0, totalEvents = 0, readErrs = 0, consecErrs = 0, wakeEvents = 8u;
+    __atomic_store_n(&gTouchWorkerReady, 1u, __ATOMIC_RELEASE);
     for (;;) {
+        if (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE) != 0u) {
+            if (prevCount > 0u) {
+                publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);
+                prevCount = 0u;
+            }
+            __atomic_store_n(&gTouchPaused, 1u, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE) != 0u) {
+                IOSleep(25);
+            }
+            __atomic_store_n(&gTouchPaused, 0u, __ATOMIC_RELEASE);
+            // Allow panel/TDDI power rails and DPU timing to settle before SPI recovery.
+            IOSleep(80);
+            for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+                if (recoverTouch("wake", true)) break;
+                IOSleep(150);
+            }
+            consecErrs = 0u;
+            wakeEvents = 0u;
+            continue;
+        }
         uint32_t irqLevel = rd32(s->tlmmIrq.va, 4u) & 1u;
         // Unconditionally poll NT36536 coordinate buffer at 125 Hz (8 ms): NT36536 INT (GPIO 158) is a short
         // falling-edge pulse that 8 ms level-sampling can miss completely! A 65-byte SPI read takes ~130 us.
         unsigned cnt = 0;
         int rrc = nvt_read_coords_nt36536(&s->chip, fingers, &cnt, raw);
         if (rrc == 0) {
+            consecErrs = 0u;
             if (cnt > 0u || prevCount > 0u) {
                 uint32_t hx = 0, hy = 0;
-                if (cnt > 0u && &iceland_input_boost) iceland_input_boost(450u);
+                if (cnt > 0u && &iceland_input_boost) iceland_input_boost(260u);
                 publishFingers(fingers, cnt, rotMode, flipMask, &hx, &hy);
-                if (cnt != prevCount || (totalEvents < 12u && cnt > 0u)) {
-                    iceland_power_log("iceland-touch: event #%u fingers=%u raw=(%u,%u) hid=(%u,%u)\n",
-                                      ++totalEvents, cnt,
-                                      cnt ? fingers[0].x : 0u, cnt ? fingers[0].y : 0u, hx, hy);
+                if (cnt != prevCount || (totalEvents < 12u && cnt > 0u) || (wakeEvents < 6u && cnt > 0u)) {
+                    const int hidRc = (&native_hid_input_results) ? native_hid_input_results[6] : -999;
+                    if (wakeEvents < 6u && cnt > 0u) {
+                        ++wakeEvents;
+                        iceland_power_log("iceland-touch: wake-event #%u fingers=%u raw=(%u,%u) hid=(%u,%u) rep=%u hid_rc=%d\n",
+                                          wakeEvents, cnt,
+                                          fingers[0].x, fingers[0].y, hx, hy,
+                                          native_touch_hid_reports, hidRc);
+                    } else if (totalEvents < 12u || cnt != prevCount) {
+                        iceland_power_log("iceland-touch: event #%u fingers=%u raw=(%u,%u) hid=(%u,%u)\n",
+                                          ++totalEvents, cnt,
+                                          cnt ? fingers[0].x : 0u, cnt ? fingers[0].y : 0u, hx, hy);
+                    }
                 }
                 prevCount = cnt;
             }
         } else {
-            // If another driver raced on QUP4 GCC vote register, re-assert QUP4_SE0 clock vote immediately!
+            // If QUP4 GCC vote or GENI SPI state was disturbed, re-vote and recover automatically.
+            consecErrs++;
             if (++readErrs <= 5u || (readErrs % 100u) == 0u) {
                 wr32(s->gccVote.va, voteOff, rd32(s->gccVote.va, voteOff) | TB_VOTE_ALL);
                 iceland_power_log("iceland-touch: read_coords err=%d (#%u, revoted QUP4)\n", rrc, readErrs);
             }
+            if (consecErrs == 5u || (consecErrs % 250u) == 0u) {
+                (void)recoverTouch("err-recovery", false);
+            }
         }
         if (++totalPolls == 1u) {
-            iceland_power_log("iceland-touch: READY scanning (irq_pin158=%u, PID=0x%04x, ver=0x%02x, rot=%u, flip=%u, poll=uncond)\n",
+            iceland_power_log("iceland-touch: READY scanning (irq_pin158=%u, PID=0x%04x, ver=0x%02x, rot=%u, flip=%u, poll=adaptive)\n",
                               irqLevel, info.pid, info.fw_ver, rotMode, flipMask);
         }
-        IOSleep(8);
+        static uint32_t idlePolls = 0u;
+        if (cnt > 0u || prevCount > 0u || irqLevel == 0u) {
+            idlePolls = 0u;
+        } else if (idlePolls < 450u) {
+            ++idlePolls;
+        }
+        // Poll at 5 ms (~180-200 Hz) while touching & for ~2 s after lift so every 8.33 ms (120 Hz)
+        // VSync frame is guaranteed a fresh touch coordinate with zero beat-frequency drag stutter;
+        // drop to 25 ms (40 Hz) in deep idle to save SPI/CPU wakeups.
+        IOSleep(idlePolls >= 400u ? 25u : 5u);
     }
 }
 }  // namespace
+
+extern "C" void iceland_touch_sleep(bool asleep) {
+    if (!__atomic_load_n(&gTouchWorkerReady, __ATOMIC_ACQUIRE)) return;
+    if (asleep) {
+        const bool already = __atomic_exchange_n(&gTouchAsleep, 1u, __ATOMIC_ACQ_REL) != 0u;
+        for (unsigned waited = 0u; waited < 250u && __atomic_load_n(&gTouchPaused, __ATOMIC_ACQUIRE) == 0u; waited += 5u) {
+            IOSleep(5);
+        }
+        if (!already) {
+            iceland_power_log("iceland-touch: sleep pause (paused=%u)\n",
+                              __atomic_load_n(&gTouchPaused, __ATOMIC_ACQUIRE));
+        }
+    } else {
+        __atomic_store_n(&gTouchAsleep, 0u, __ATOMIC_RELEASE);
+    }
+}
 
 extern "C" void iceland_touch_probe(void) {
     unsigned stage = 0;

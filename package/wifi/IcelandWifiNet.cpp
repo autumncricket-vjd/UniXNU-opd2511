@@ -57,6 +57,7 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" void iceland_wifi_runtime_wake(void) __attribute__((weak_import));
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -489,6 +490,7 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+  bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);               // deliver RX frames (ARP/DHCP) to BPF listeners (configd router ARP check!)
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
@@ -1193,4 +1195,15 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 #endif
+}
+
+// Upstream UniXNU-sheng PCIe Ath12kWifi keeps the station vdev/peer intact across s2idle
+// (calling nw_wifi_power(false) right before CPU quiesce races vdev/peer teardown and
+// leaves WCN7860 dp_tx completing with peer_id 0). On wake, refresh PCIe0 MSI delivery
+// and clear the scan-policy throttle so Ath12kWifi resumes seamlessly.
+extern "C" void iceland_wifi_net_sleep(bool asleep) {
+  if (asleep) return;
+  if (!gPower) return;
+  gAir = {};
+  if (iceland_wifi_runtime_wake) iceland_wifi_runtime_wake();
 }

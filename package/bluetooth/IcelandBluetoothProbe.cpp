@@ -2,10 +2,11 @@
 // OnePlus Pad 3 Pro (OPD2513 / SM8850P) Full Bluetooth Driver (WCN786x Brahma 2.0 over GENI HS-UART 0x01994000).
 // Pure PIO/FIFO GENI HS-UART mode: ZERO apps-smmu@15000000 writes (100% Gunyah EL2 safe).
 // Verified OPD2513 SM8850P hardware constants (live.dts + kaanapali-linux/gcc-kaanapali.c):
-//   - QUP3 SE5 UART: 0x01994000 (0x4000), GCC vote 0x52018 bits {8,9,10,11,17}, halt 0xa8630, RCG 0xa8640
+//   - QUP3 SE5 UART: 0x01994000 (0x4000), QUP3 common: 0x019c0000, GIC SPI 587 (INTID 619)
+//   - GCC vote 0x52018 bits {8,9,10,11,17}, halt 0xa8630, RCG 0xa8640 (51.2 MHz -> 3.2 Mbps exact)
 //   - TLMM (0x0f100000): GPIO 24 (CTS), 25 (RTS), 26 (TX), 27 (RX), all func=1 (qup3_se5)
 //   - Shared WCN786x power: 6 RPMh VRM rails + rfclka1 + pmk8850@0 gpio3 sleep_clk + pmh0104@9 gpio5 bt_en
-//   - Firmware: brhbtfw20.tlv (288,968 B) + brhbtnv20.bin (13,965 B) via QCA EDL 0xFC00 TLV download
+//   - Firmware: brhbtfw20.tlv + brhbtnv20.bin via QCA EDL 0xFC00 TLV download at 3.2 Mbps
 //   - Front-end: /dev/cu.BLTH (qbt_tty.c) + /arm-io/bluetooth + IOService("bluetooth") for macOS 27.3 bluetoothd
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -24,6 +25,8 @@ extern "C" {
 #include "qbt_transport.h"
 int iceland_wcn_power_get(unsigned radio) __attribute__((weak_import));
 int iceland_wcn_bt_reset(bool high) __attribute__((weak_import));
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
+                      uint32_t *readback, uint64_t *router) __attribute__((weak_import));
 int sheng_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void sheng_fw_close(void *handle) __attribute__((weak_import));
@@ -38,6 +41,8 @@ namespace {
 constexpr uint64_t kGcc      = 0x00100000ULL;
 constexpr uint64_t kTlmm     = 0x0f100000ULL;
 constexpr uint64_t kUartSe   = 0x01994000ULL;
+constexpr uint64_t kQup3Cmn  = 0x019c0000ULL;
+constexpr uint32_t kBtIntid  = 619u; // QUP3 SE5 UART18: GIC SPI 587 + 32
 
 constexpr uint32_t kVoteOff  = 0x52018u;
 constexpr uint32_t kVoteBits = (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11) | (1u << 17);
@@ -50,11 +55,11 @@ constexpr uint32_t kRcgS5    = 0xa8640u; // gcc-kaanapali.c:968
 constexpr uint32_t kGeniForceDef   = 0x0020u;
 constexpr uint32_t kGeniOutput     = 0x0024u;
 constexpr uint32_t kGeniCgc        = 0x0028u;
-constexpr uint32_t kGeniStatus     = 0x0040u;
 constexpr uint32_t kGeniMClk       = 0x0048u;
 constexpr uint32_t kGeniSClk       = 0x004cu;
 constexpr uint32_t kGeniFwRev      = 0x0068u;
 constexpr uint32_t kGeniClkSel     = 0x007cu;
+constexpr uint32_t kGeniLoopback   = 0x022cu;
 constexpr uint32_t kGeniDmaMode    = 0x0258u;
 constexpr uint32_t kGeniTxCfg      = 0x025cu;
 constexpr uint32_t kGeniTxPack0    = 0x0260u;
@@ -76,15 +81,28 @@ constexpr uint32_t kGeniMIrqClr    = 0x0618u;
 constexpr uint32_t kGeniSCmd0      = 0x0630u;
 constexpr uint32_t kGeniSCmdCtrl   = 0x0634u;
 constexpr uint32_t kGeniSIrqSt     = 0x0640u;
+constexpr uint32_t kGeniSIrqEn     = 0x0644u;
 constexpr uint32_t kGeniSIrqClr    = 0x0648u;
+constexpr uint32_t kGeniMIrqEn     = 0x0614u;
 constexpr uint32_t kGeniTxFifo     = 0x0700u;
 constexpr uint32_t kGeniRxFifo     = 0x0780u;
 constexpr uint32_t kGeniTxFifoSt   = 0x0800u;
 constexpr uint32_t kGeniRxFifoSt   = 0x0804u;
 constexpr uint32_t kGeniRxWm       = 0x0810u;
 constexpr uint32_t kGeniRxRfrWm    = 0x0814u;
+constexpr uint32_t kGeniIos        = 0x0908u;
+constexpr uint32_t kGeniDmaTxClr   = 0x0c44u;
+constexpr uint32_t kGeniDmaRxClr   = 0x0d44u;
+constexpr uint32_t kGeniSeGsiEn    = 0x0e18u;
+constexpr uint32_t kGeniSeIrqEn    = 0x0e1cu;
+constexpr uint32_t kGeniSeGsiCfg   = 0x0e30u;
 
-constexpr uint8_t kQcaBaud115200  = 0x00u;
+constexpr uint32_t kSeIrqS         = (1u << 3);
+constexpr uint32_t kSIrqRxMask     = (1u << 26) | (1u << 27); // S_RX_FIFO_WATERMARK | S_RX_FIFO_LAST
+constexpr uint32_t kSIrqErrMask    = (3u << 9) | (3u << 11) | (3u << 24);
+
+constexpr uint8_t kQcaBaud115200   = 0x00u;
+constexpr uint8_t kQcaBaud3200000  = 0x11u;
 
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 bool mapRegion(uint64_t phys, uint64_t len, Region &r) {
@@ -107,19 +125,24 @@ uint64_t nowMs() {
 }
 
 struct BtCtx {
-    Region gccVote, gccHalt, gccS5, tlmmPins, se;
+    Region gccVote, gccHalt, gccS5, tlmmPins, qup3, se;
     IOService *radio;
     uint8_t bdaddr[6];
     uint32_t activeBaud;
+    uint32_t oversampling;
+    bool rcgUnlocked;
+    uint64_t dfsHz[8];
     bool uartReady;
     bool fwLoaded;
+    bool irqAttached;
     volatile uint32_t wakeFlag;
     volatile int powerReq;
+    volatile uint64_t irqCount;
     // Software RX staging ring so TX never starves RX and qbt_transport_receive() backpressure never drops bytes
     static constexpr uint32_t kRxRingCap = 32768u;
     uint8_t rxRing[kRxRingCap];
     uint32_t rxHead, rxLen, rxMaxLen;
-    uint64_t rxBackp, rxDropHw, lineErrs;
+    uint64_t rxBackp, lineErrs;
     bool rtsPaused;
 };
 
@@ -143,10 +166,22 @@ void btWaitMs(BtCtx *b, uint32_t ms) {
     thread_block(THREAD_CONTINUE_NULL);
 }
 
+void btUartIrq(void *ctx) {
+    BtCtx *b = static_cast<BtCtx *>(ctx);
+    if (!b || !b->se.va) return;
+    if ((rd32(b->se.va, kGeniSeIrqEn) & kSeIrqS) == 0u) return;
+    if ((rd32(b->se.va, kGeniSIrqSt) & rd32(b->se.va, kGeniSIrqEn)) == 0u) return;
+    // Close S-sequencer top gate in interrupt context before EOI; worker re-opens before next idle wait.
+    wr32(b->se.va, kGeniSeIrqEn, 0u);
+    b->irqCount = b->irqCount + 1u;
+    btOnWake(b);
+}
+
 int btOnPower(void *ctx, bool enable) {
     BtCtx *b = static_cast<BtCtx *>(ctx);
     if (!b) return -1;
-    iceland_power_log("iceland-bt: btOnPower(%d) called (fwLoaded=%d)\n", enable ? 1 : 0, b->fwLoaded ? 1 : 0);
+    iceland_power_log("iceland-bt: btOnPower(%d) called (fwLoaded=%d baud=%u)\n",
+                      enable ? 1 : 0, b->fwLoaded ? 1 : 0, b->activeBaud);
     __atomic_store_n(&b->powerReq, enable ? 1 : -1, __ATOMIC_RELEASE);
     btOnWake(b);
     return 0;
@@ -155,9 +190,9 @@ int btOnPower(void *ctx, bool enable) {
 uint32_t uartRxDrainToRing(BtCtx *b) {
     if (!b || !b->se.va) return 0u;
     const uintptr_t seVa = b->se.va;
-    uint32_t sirq = rd32(seVa, kGeniSIrqSt);
-    if (sirq & ((3u << 9) | (3u << 11) | (3u << 24))) b->lineErrs++;
-    uint32_t st = rd32(seVa, kGeniRxFifoSt);
+    const uint32_t sirq = rd32(seVa, kGeniSIrqSt);
+    if (sirq & kSIrqErrMask) b->lineErrs++;
+    const uint32_t st = rd32(seVa, kGeniRxFifoSt);
     uint32_t words = st & 0x01ffffffu;
     uint32_t got = 0;
     while (words-- > 0u) {
@@ -169,7 +204,7 @@ uint32_t uartRxDrainToRing(BtCtx *b) {
             b->rxBackp++;
             break;
         }
-        uint8_t ch = (uint8_t)(rd32(seVa, kGeniRxFifo) & 0xffu);
+        const uint8_t ch = (uint8_t)(rd32(seVa, kGeniRxFifo) & 0xffu);
         b->rxRing[(b->rxHead + b->rxLen) % BtCtx::kRxRingCap] = ch;
         b->rxLen++;
         got++;
@@ -192,29 +227,33 @@ bool uartTxBytes(uintptr_t seVa, const uint8_t *buf, uint32_t len, BtCtx *rxDrai
     wr32(seVa, kUartTxTransLen, len);
     wr32(seVa, kGeniMCmd0, (1u << 27)); // UART_START_TX
     for (uint32_t i = 0; i < len; ++i) {
-        for (unsigned t = 0; t < 50000u; ++t) {
-            if (rxDrainCtx) (void)uartRxDrainToRing(rxDrainCtx);
+        for (unsigned t = 0; t < 100000u; ++t) {
+            if (rxDrainCtx && (rd32(seVa, kGeniRxFifoSt) & 0x01ffffffu)) {
+                (void)uartRxDrainToRing(rxDrainCtx);
+            }
             if ((rd32(seVa, kGeniTxFifoSt) & 0x0fffffffu) < 14u) break;
-            IODelay(2);
+            IODelay(1);
         }
         wr32(seVa, kGeniTxFifo, buf[i]);
     }
-    // Wait for M_CMD_DONE (bit 0) while continuously draining RX so full-duplex ACL traffic never overflows!
-    for (unsigned t = 0; t < 100000u; ++t) {
-        if (rxDrainCtx) (void)uartRxDrainToRing(rxDrainCtx);
+    // Wait for M_CMD_DONE (bit 0) while draining RX so full-duplex ACL/A2DP traffic never overflows
+    for (unsigned t = 0; t < 200000u; ++t) {
+        if (rxDrainCtx && (rd32(seVa, kGeniRxFifoSt) & 0x01ffffffu)) {
+            (void)uartRxDrainToRing(rxDrainCtx);
+        }
         if (rd32(seVa, kGeniMIrqSt) & 1u) {
             wr32(seVa, kGeniMIrqClr, 1u);
             native_bt_stats[6] += len;
             return true;
         }
-        IODelay(2);
+        IODelay(1);
     }
     native_bt_stats[6] += len;
     return false;
 }
 
 uint32_t uartRxDrain(uintptr_t seVa, uint8_t *out, uint32_t cap) {
-    uint32_t st = rd32(seVa, kGeniRxFifoSt);
+    const uint32_t st = rd32(seVa, kGeniRxFifoSt);
     uint32_t words = st & 0x01ffffffu;
     uint32_t n = 0;
     while (words-- > 0u && n < cap) {
@@ -227,17 +266,35 @@ uint32_t uartRxDrain(uintptr_t seVa, uint8_t *out, uint32_t cap) {
     return n;
 }
 
+// Drain raw RX FIFO for ms milliseconds (used around baud switches and SoC logging disable retries)
+uint32_t uartRxDiscardMs(uintptr_t seVa, uint32_t ms) {
+    uint32_t total = 0;
+    const uint64_t end = nowMs() + ms;
+    while (nowMs() < end) {
+        uint32_t words = rd32(seVa, kGeniRxFifoSt) & 0x01ffffffu;
+        if (words) {
+            while (words-- > 0u) {
+                (void)rd32(seVa, kGeniRxFifo);
+                total++;
+            }
+            wr32(seVa, kGeniSIrqClr, 0xffffffffu);
+        } else {
+            IODelay(200);
+        }
+    }
+    return total;
+}
+
 // Wait for an HCI event packet (0x04 <evt> <plen> <params...>) within timeoutMs
 uint32_t waitHciEvent(uintptr_t seVa, uint8_t *buf, uint32_t cap, uint32_t timeoutMs) {
     uint32_t got = 0;
     const uint64_t end = nowMs() + timeoutMs;
     while (nowMs() < end) {
-        uint32_t n = uartRxDrain(seVa, buf + got, cap - got);
+        const uint32_t n = uartRxDrain(seVa, buf + got, cap - got);
         got += n;
-        // Scan for valid complete HCI Event (0x04, evt, plen)
         for (uint32_t i = 0; i + 3u <= got; ++i) {
             if (buf[i] == 0x04u) {
-                uint32_t need = 3u + buf[i + 2u];
+                const uint32_t need = 3u + buf[i + 2u];
                 if (i + need <= got) {
                     if (i > 0u) memmove(buf, buf + i, got - i);
                     return got - i;
@@ -246,26 +303,35 @@ uint32_t waitHciEvent(uintptr_t seVa, uint8_t *buf, uint32_t cap, uint32_t timeo
             }
         }
         if (got >= cap) break;
-        IODelay(200);
+        IODelay(100);
     }
     return got;
 }
 
-// Compute frequency in Hz of a Qualcomm RCG2 DFS entry (cfg, m, n)
+// Scan arbitrary stream for Command Complete (0x04 0x0e plen ncmd opLo opHi status)
+int findCmdComplete(const uint8_t *buf, uint32_t len, uint8_t opLo, uint8_t opHi) {
+    for (uint32_t i = 0; i + 7u <= len; ++i) {
+        if (buf[i] == 0x04u && buf[i + 1u] == 0x0eu && buf[i + 2u] >= 4u &&
+            buf[i + 4u] == opLo && buf[i + 5u] == opHi) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// Compute frequency in Hz of a SM8850P RCG2 DFS level (separate 8-word CFG/M/N arrays at +0x1c/+0x5c/+0x9c)
 uint64_t rcgEntryHz(uint32_t cfg, uint32_t m, uint32_t nReg) {
-    const uint32_t src = (cfg >> 8) & 7u;
-    const uint32_t div2 = (cfg & 0x1fu) ? (cfg & 0x1fu) : 1u;
+    const uint32_t src  = (cfg >> 8) & 7u;
+    const uint32_t hid  = cfg & 0x1fu;
     const uint32_t mode = (cfg >> 12) & 3u;
     uint64_t parent = 0;
     if (src == 0u) parent = 19200000ULL;       // bi_tcxo
     else if (src == 1u) parent = 600000000ULL; // gpll0_out_main
     else if (src == 6u) parent = 300000000ULL; // gpll0_out_even
     else return 0;
-    uint64_t hz = (parent * 2ULL) / (div2 + 1ULL);
+    uint64_t hz = hid ? ((parent * 2ULL) / (hid + 1ULL)) : parent;
     if (mode != 0u && m != 0u) {
-        uint32_t notNminusM = nReg & 0xffffu;
-        uint32_t nMinusM = (~notNminusM) & 0xffffu;
-        uint32_t n = nMinusM + m;
+        const uint32_t n = ((~nReg) & 0xffffu) + m;
         if (n > 0u) hz = (hz * m) / n;
     }
     return hz;
@@ -273,26 +339,159 @@ uint64_t rcgEntryHz(uint32_t cfg, uint32_t m, uint32_t nReg) {
 
 bool programRcg(uintptr_t gccS5Va, uint32_t srcSel, uint32_t m, uint32_t n) {
     const uint32_t rcgBase = kRcgS5 & 0xfffu;
-    // Clear SE_DFS_CTRL (+0x14 bit 0 = DFS_EN) FIRST so RCG2 stops overriding CFG/M/N/D with PERF_DFSR[0]!
-    // Matches UniXNU-sheng Sm8550GeniUart (bluetooth_platform.c:49-51: clear +0x14, CFG = (cur & ~0x7fff) | 0x2601).
-    wr32(gccS5Va, rcgBase + 0x14u, 0u);
+    // Preserve upper CFG bits (e.g. HW_CLK_CTRL_MODE bit 20 = 0x00100000) and leave CMD_DFSR untouched when DFS is off.
     const uint32_t curCfg = rd32(gccS5Va, rcgBase + 0x04u);
-    const uint32_t mode = (m && n) ? (2u << 12) : 0u;
-    const uint32_t nextCfg = (curCfg & ~0x00107fffu) | mode | ((srcSel & 7u) << 8) | 1u;
-    wr32(gccS5Va, rcgBase + 0x04u, nextCfg);
-    if (m && n) {
+    const uint32_t mode = (n != 0u && m != n) ? (2u << 12) : 0u;
+    const uint32_t nextCfg = (curCfg & ~(0x1fu | (7u << 8) | (3u << 12))) | mode | ((srcSel & 7u) << 8) | 1u;
+    if (n != 0u) {
+        uint32_t d = n;
+        if (d < m) d = m;
+        if (d > 2u * (n - m)) d = 2u * (n - m);
         wr32(gccS5Va, rcgBase + 0x08u, m & 0xffffu);
         wr32(gccS5Va, rcgBase + 0x0cu, (~(n - m)) & 0xffffu);
-        wr32(gccS5Va, rcgBase + 0x10u, (~n) & 0xffffu);
+        wr32(gccS5Va, rcgBase + 0x10u, (~d) & 0xffffu);
     }
+    wr32(gccS5Va, rcgBase + 0x04u, nextCfg);
     wr32(gccS5Va, rcgBase + 0x00u, rd32(gccS5Va, rcgBase + 0x00u) | 1u);
     for (unsigned t = 0; t < 1000u; ++t) {
         if ((rd32(gccS5Va, rcgBase + 0x00u) & 1u) == 0u) break;
-        IODelay(1);
+        IODelay(2);
     }
-    const uint32_t dfsAfter = rd32(gccS5Va, rcgBase + 0x14u);
+    const uint32_t cmdAfter = rd32(gccS5Va, rcgBase + 0x00u);
     const uint32_t cfgAfter = rd32(gccS5Va, rcgBase + 0x04u);
-    return (dfsAfter & 1u) == 0u && ((cfgAfter & 0x7fffu) == (nextCfg & 0x7fffu));
+    iceland_power_log("iceland-bt: RCG set src=%u m=%u n=%u -> cmd=0x%x cfg=0x%x(from 0x%x) m=0x%x n=0x%x d=0x%x\n",
+                      srcSel, m, n, cmdAfter, cfgAfter, curCfg,
+                      rd32(gccS5Va, rcgBase + 0x08u), rd32(gccS5Va, rcgBase + 0x0cu), rd32(gccS5Va, rcgBase + 0x10u));
+    return (cmdAfter & 1u) == 0u;
+}
+
+// Configure SE5 RCG / DFS + M/S clock dividers for exact baud rate (NO S_CANCEL; caller holds RFR when switching live)
+bool seSetBaud(BtCtx *b, uint32_t baud) {
+    const uint64_t want = (uint64_t)baud * b->oversampling;
+    if (b->rcgUnlocked) {
+        // SM8850P gcc-kaanapali.c QUP3 SE5 rates dividing standard & HS-UART rates (src 0 = XO 19.2M, src 6 = GPLL0_EVEN 300M)
+        static const struct { uint32_t hz, src, m, n; } kRates[] = {
+            {  7372800u, 6u,  384u, 15625u },
+            { 14745600u, 6u,  768u, 15625u },
+            { 19200000u, 0u,    0u,     0u },
+            { 29491200u, 6u, 1536u, 15625u },
+            { 32000000u, 6u,    8u,    75u },
+            { 48000000u, 6u,    4u,    25u },
+            { 51200000u, 6u,   64u,   375u },
+            { 64000000u, 6u,   16u,    75u },
+            { 96000000u, 6u,    8u,    25u },
+        };
+        for (unsigned i = 0; i < sizeof(kRates) / sizeof(kRates[0]); ++i) {
+            if (kRates[i].hz % want == 0u) {
+                const uint32_t div = (uint32_t)(kRates[i].hz / want);
+                if (!programRcg(b->gccS5.va, kRates[i].src, kRates[i].m, kRates[i].n)) return false;
+                wr32(b->se.va, kGeniClkSel, 0u);
+                wr32(b->se.va, kGeniMClk, (div << 4) | 1u);
+                wr32(b->se.va, kGeniSClk, (div << 4) | 1u);
+                iceland_power_log("iceland-bt: %u baud -> RCG %u Hz / div=%u / osr=%u\n",
+                                  baud, kRates[i].hz, div, b->oversampling);
+                return true;
+            }
+        }
+        return false;
+    }
+    for (uint32_t l = 0; l < 8u; ++l) {
+        if (b->dfsHz[l] != 0u && (b->dfsHz[l] % want) == 0u) {
+            const uint32_t div = (uint32_t)(b->dfsHz[l] / want);
+            wr32(b->se.va, kGeniClkSel, l);
+            wr32(b->se.va, kGeniMClk, (div << 4) | 1u);
+            wr32(b->se.va, kGeniSClk, (div << 4) | 1u);
+            iceland_power_log("iceland-bt: %u baud -> DFS[%u] %llu Hz / div=%u / osr=%u\n",
+                              baud, l, (unsigned long long)b->dfsHz[l], div, b->oversampling);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Switch WCN786x + host GENI SE5 UART from 115200 to 3.2 Mbps (matches Linux hci_qca qca_setup for WCN7860)
+bool switchBaud3200000(BtCtx *b) {
+    static const uint8_t kIbsWake[1]  = { 0xfdu };
+    static const uint8_t kPeri3m2[7]  = { 0x31u, 0x00u, 0xf1u, 0xffu, 0x02u, 0x02u, kQcaBaud3200000 };
+    static const uint8_t kHci3m2[5]   = { 0x01u, 0x48u, 0xfcu, 0x01u, kQcaBaud3200000 };
+    static const uint8_t kQcaVer[5]   = { 0x01u, 0x00u, 0xfcu, 0x01u, 0x19u };
+    uint8_t rx[64] = {};
+
+    (void)uartTxBytes(b->se.va, kIbsWake, sizeof(kIbsWake));
+    (void)uartRxDiscardMs(b->se.va, 10u);
+
+    (void)uartTxBytes(b->se.va, kPeri3m2, sizeof(kPeri3m2));
+    (void)waitHciEvent(b->se.va, rx, sizeof(rx), 100u);
+
+    // Hold RFR NOT READY while both host and controller transition to 3.2 Mbps
+    wr32(b->se.va, kGeniManualRfr, (1u << 31) | (1u << 1));
+    if (!uartTxBytes(b->se.va, kHci3m2, sizeof(kHci3m2))) {
+        wr32(b->se.va, kGeniManualRfr, 0u);
+        return false;
+    }
+    IOSleep(5);
+    if (!seSetBaud(b, 3200000u)) {
+        wr32(b->se.va, kGeniManualRfr, 0u);
+        return false;
+    }
+    wr32(b->se.va, kGeniManualRfr, 0u);
+
+    const uint32_t junk = uartRxDiscardMs(b->se.va, 20u);
+    const uint32_t ios = rd32(b->se.va, kGeniIos);
+    const bool ctsAsserted = (((ios >> 1) & 1u) == 0u);
+    if (ctsAsserted) {
+        wr32(b->se.va, kGeniTxCfg, 0u); // honor hardware CTS
+    }
+    iceland_power_log("iceland-bt: 3.2M switch junk=%uB ios=0x%08x cts=%d\n", junk, ios, ctsAsserted ? 1 : 0);
+
+    // Confirm WCN786x answers QCA_READ_SOC_VERSION cleanly at 3.2 Mbps
+    memset(rx, 0, sizeof(rx));
+    (void)uartTxBytes(b->se.va, kQcaVer, sizeof(kQcaVer));
+    const uint32_t vN = waitHciEvent(b->se.va, rx, sizeof(rx), 200u);
+    const bool ok = (vN >= 7u && rx[0] == 0x04u && rx[1] == 0x0eu && rx[4] == 0x00u && rx[5] == 0xfcu && rx[6] == 0x00u);
+    iceland_power_log("iceland-bt: QCA_READ_SOC_VERSION @3.2M ok=%d rx=%u (%02x %02x %02x %02x %02x %02x %02x)\n",
+                      ok ? 1 : 0, vN, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6]);
+    return ok;
+}
+
+// Disable WCN786x unsolicited SoC debug logging (EDL 0xFC17 {0x14, 0x00}; btqca qca_disable_soc_logging)
+void disableSocLogging(uintptr_t seVa) {
+    static const uint8_t kNoLog[6] = { 0x01u, 0x17u, 0xfcu, 0x02u, 0x14u, 0x00u };
+    uint8_t buf[256];
+    uint32_t drained = 0, scanned = 0, tries = 0;
+    int st = -1;
+
+    for (tries = 1u; tries <= 3u; ++tries) {
+        if (tries > 1u) {
+            drained += uartRxDiscardMs(seVa, 50u);
+        }
+        if (!uartTxBytes(seVa, kNoLog, sizeof(kNoLog))) {
+            st = -2;
+        } else {
+            uint32_t keep = 0;
+            const uint64_t end = nowMs() + 200ULL;
+            while (st < 0 && nowMs() < end) {
+                const uint32_t got = uartRxDrain(seVa, buf + keep, (uint32_t)sizeof(buf) - keep);
+                if (got == 0u) {
+                    IODelay(250);
+                    continue;
+                }
+                scanned += got;
+                const uint32_t total = keep + got;
+                const int at = findCmdComplete(buf, total, 0x17u, 0xfcu);
+                if (at >= 0 && (uint32_t)at + 6u < total) {
+                    st = (int)buf[at + 6];
+                    break;
+                }
+                keep = (total > 7u) ? 7u : total;
+                memmove(buf, buf + total - keep, keep);
+            }
+        }
+        if (st == 0) break;
+        st = -1;
+    }
+    iceland_power_log("iceland-bt: SoC logging off: %s (st=%d tries=%u scanned=%u drained=%u)\n",
+                      (st == 0) ? "CONFIRMED" : "NOT confirmed", st, tries, scanned, drained);
 }
 
 bool sendTlvBlob(uintptr_t seVa, const uint8_t *data, uint32_t totalLen, bool waitEach, uint32_t &segsOut, uint8_t &lastStatus) {
@@ -303,8 +502,8 @@ bool sendTlvBlob(uintptr_t seVa, const uint8_t *data, uint32_t totalLen, bool wa
     lastStatus = 0xffu;
     uint32_t off = 0;
     while (off < totalLen) {
-        uint32_t n = (totalLen - off > kMaxSeg) ? kMaxSeg : (totalLen - off);
-        bool isLast = (off + n >= totalLen);
+        const uint32_t n = (totalLen - off > kMaxSeg) ? kMaxSeg : (totalLen - off);
+        const bool isLast = (off + n >= totalLen);
         cmd[0] = 0x01u;
         cmd[1] = 0x00u;
         cmd[2] = 0xfcu;
@@ -315,18 +514,16 @@ bool sendTlvBlob(uintptr_t seVa, const uint8_t *data, uint32_t totalLen, bool wa
         if (!uartTxBytes(seVa, cmd, 6u + n)) return false;
         segsOut++;
         if (waitEach || isLast) {
-            uint32_t rN = waitHciEvent(seVa, rx, sizeof(rx), isLast ? 2000u : 500u);
+            const uint32_t rN = waitHciEvent(seVa, rx, sizeof(rx), isLast ? 2000u : 500u);
             if (rN >= 6u && rx[0] == 0x04u && rx[1] == 0x0eu && rx[4] == 0x00u && rx[5] == 0xfcu) {
                 lastStatus = (rN >= 7u) ? rx[6] : 0xffu;
                 if (lastStatus != 0u) return false;
             } else if (rN >= 4u && rx[0] == 0x04u && rx[1] == 0xffu) {
-                // VSE completion event (04 ff len 00 ...)
                 lastStatus = rx[3];
             } else if (isLast) {
                 return false;
             }
         } else {
-            // Drain any stray unsolicited events while streaming
             uint8_t trash[32];
             (void)uartRxDrain(seVa, trash, sizeof(trash));
         }
@@ -374,23 +571,24 @@ void publishBluetoothService(BtCtx *b, const uint8_t mac[6], uint32_t baud) {
 void btWorker(void *arg, wait_result_t) {
     const unsigned mode = static_cast<unsigned>(reinterpret_cast<uintptr_t>(arg));
     IOSleep(3200);
-    IOLog("iceland-bt: starting SM8850P WCN786x BT Driver (/dev/cu.BLTH + EDL TLV, mode=%u)\n", mode);
+    IOLog("iceland-bt: starting SM8850P WCN786x BT Driver (/dev/cu.BLTH + 3.2M HS-UART, mode=%u)\n", mode);
 
     BtCtx *b = static_cast<BtCtx *>(IOMalloc(sizeof(BtCtx)));
     if (!b) { native_bt_stats[0] = 0xffffffffu; thread_terminate(current_thread()); return; }
     memset(b, 0, sizeof(*b));
     b->activeBaud = 115200u;
+    b->oversampling = 16u;
     gBt = b;
 
     // 1. Register /dev/cu.BLTH BSD TTY front-end AND publish early /arm-io/bluetooth before launchd starts
     struct qbt_transport_ops ops = { b, btOnWake, btOnPower };
-    int ttyRc = qbt_transport_init(&ops);
+    const int ttyRc = qbt_transport_init(&ops);
     native_bt_stats[0] = 1u;
     native_bt_stats[1] = (uint32_t)ttyRc;
     IOLog("iceland-bt: /dev/cu.BLTH registered rc=%d\n", ttyRc);
     {
         static const uint8_t kEarlyMac[6] = { 0x78u, 0x55u, 0x00u, 0x01u, 0x5au, 0xadu };
-        publishBluetoothService(b, kEarlyMac, 115200u);
+        publishBluetoothService(b, kEarlyMac, 3200000u);
     }
 
     if (!mapRegion(kGcc + (kVoteOff & ~0xfffu), 0x1000, b->gccVote) ||
@@ -403,16 +601,17 @@ void btWorker(void *arg, wait_result_t) {
         thread_terminate(current_thread());
         return;
     }
+    (void)mapRegion(kQup3Cmn, 0x1000, b->qup3);
 
     const uint32_t voteBefore = rd32(b->gccVote.va, kVoteOff & 0xfffu);
     native_bt_stats[2] = voteBefore;
 
     if (mode >= 2u) {
-        // Wait for Peach Wi-Fi to reach RADIO UP! (stage>=20, up to 25s) before asserting BT_EN so BT finishes TLV before BlueTool starts!
+        // Wait for WCN786x Wi-Fi to finish bring-up (stage>=20, up to 25s) before asserting BT_EN
         unsigned wifiArg = 0;
         if (PE_parse_boot_argn("wifi", &wifiArg, sizeof(wifiArg)) && wifiArg >= 2u && &native_wifi_stats[0] != nullptr) {
             for (unsigned w = 0; w < 500u; ++w) {
-                int32_t ws = (int32_t)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
+                const int32_t ws = (int32_t)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
                 if (ws < 0 || ws >= 20) break;
                 IOSleep(50);
             }
@@ -421,8 +620,8 @@ void btWorker(void *arg, wait_result_t) {
         }
 
         // Power shared WCN786x rails + sleep_clk, hold bt_en LOW while UART pins stay GPIO
-        int wcnRc = iceland_wcn_power_get ? iceland_wcn_power_get(0u) : -38;
-        int rstLoRc = iceland_wcn_bt_reset ? iceland_wcn_bt_reset(false) : -38;
+        const int wcnRc = iceland_wcn_power_get ? iceland_wcn_power_get(0u) : -38;
+        const int rstLoRc = iceland_wcn_bt_reset ? iceland_wcn_bt_reset(false) : -38;
         for (unsigned g = 0; g < 4u; ++g) wr32(b->tlmmPins.va, g * 0x1000u, (g >= 2u) ? 3u : 1u);
         Region tlmmWcn = {};
         if (mapRegion(kTlmm + 16ULL * 0x1000ULL, 4ULL * 0x1000ULL, tlmmWcn)) {
@@ -430,150 +629,146 @@ void btWorker(void *arg, wait_result_t) {
         }
         IOSleep(100);
 
-        // Try programming 0xa8640 to exact 7.3728 MHz (gcc-kaanapali.c:937 F(7372800, GPLL0_OUT_EVEN[6], 1, 384, 15625))
-        // If DFS_EN is locked, scan the 8-entry DFS table (0xa8640 + 0x1c + 0x14*i) to find 7.3728M/19.2M and 48M!
+        // Scan SM8850P DFS table (separate 8-word CFG/M/N arrays at +0x1c/+0x5c/+0x9c) WITHOUT clobbering CMD_DFSR
         const uint32_t rcgBase = kRcgS5 & 0xfffu;
         const uint32_t rcgCfg0 = rd32(b->gccS5.va, rcgBase + 0x04u);
         const uint32_t dfs0    = rd32(b->gccS5.va, rcgBase + 0x14u);
-        bool rcgUnlocked = programRcg(b->gccS5.va, 6u, 384u, 15625u);
-        const uint32_t rcgCfg1 = rd32(b->gccS5.va, rcgBase + 0x04u);
-        const uint32_t dfs1    = rd32(b->gccS5.va, rcgBase + 0x14u);
-        iceland_power_log("iceland-bt: RCG handoff dfs=(%x->%x) cfg=(%x->%x) unlk=%d\n",
-                          dfs0, dfs1, rcgCfg0, rcgCfg1, rcgUnlocked ? 1 : 0);
-
-        int dfs115Idx = -1, dfs3mIdx = -1;
-        uint32_t dfs115Div = 4u, dfs3mDiv = 1u;
-        uint64_t dfsHz[8] = {};
-        if (!rcgUnlocked) {
-            for (unsigned i = 0; i < 8u; ++i) {
-                uint32_t pCfg = rd32(b->gccS5.va, rcgBase + 0x1cu + 0x14u * i);
-                uint32_t pM   = rd32(b->gccS5.va, rcgBase + 0x20u + 0x14u * i);
-                uint32_t pN   = rd32(b->gccS5.va, rcgBase + 0x24u + 0x14u * i);
-                dfsHz[i] = rcgEntryHz(pCfg, pM, pN);
-                if (dfsHz[i] >= 7300000ULL && dfsHz[i] <= 7450000ULL && dfs115Idx < 0) { dfs115Idx = (int)i; dfs115Div = 4u; }
-                if (dfsHz[i] >= 47800000ULL && dfsHz[i] <= 48200000ULL && dfs3mIdx < 0) { dfs3mIdx = (int)i; dfs3mDiv = 1u; }
-                if (dfsHz[i] >= 95800000ULL && dfsHz[i] <= 96200000ULL && dfs3mIdx < 0) { dfs3mIdx = (int)i; dfs3mDiv = 2u; }
-            }
-            if (dfs115Idx < 0) {
-                for (unsigned i = 0; i < 8u; ++i) {
-                    if (dfsHz[i] >= 19000000ULL && dfsHz[i] <= 19400000ULL) { dfs115Idx = (int)i; dfs115Div = 10u; break; }
-                }
-            }
+        for (unsigned l = 0; l < 8u; ++l) {
+            const uint32_t pCfg = rd32(b->gccS5.va, rcgBase + 0x1cu + 4u * l);
+            const uint32_t pM   = rd32(b->gccS5.va, rcgBase + 0x5cu + 4u * l) & 0xffffu;
+            const uint32_t pN   = rd32(b->gccS5.va, rcgBase + 0x9cu + 4u * l);
+            b->dfsHz[l] = rcgEntryHz(pCfg, pM, pN);
         }
+        b->rcgUnlocked = ((dfs0 & 1u) == 0u);
+        iceland_power_log("iceland-bt: S5 RCG initial dfs=0x%x cfg=0x%x unlk=%d\n",
+                          dfs0, rcgCfg0, b->rcgUnlocked ? 1 : 0);
 
-        // Vote QUP3 SE5 clocks
+        // Vote QUP3 SE5 clocks BEFORE programming RCG / GENI registers
         wr32(b->gccVote.va, kVoteOff & 0xfffu, voteBefore | kVoteBits);
         bool clkOk = false;
         for (unsigned t = 0; t < 200u; ++t) {
-            uint32_t h = rd32(b->gccHalt.va, kHaltMAhb & 0xfffu) |
-                         rd32(b->gccHalt.va, kHaltSAhb & 0xfffu) |
-                         rd32(b->gccHalt.va, kHaltCore & 0xfffu) |
-                         rd32(b->gccS5.va,   kHaltS5 & 0xfffu);
+            const uint32_t h = rd32(b->gccHalt.va, kHaltMAhb & 0xfffu) |
+                               rd32(b->gccHalt.va, kHaltSAhb & 0xfffu) |
+                               rd32(b->gccHalt.va, kHaltCore & 0xfffu) |
+                               rd32(b->gccS5.va,   kHaltS5 & 0xfffu);
             if ((h & (1u << 31)) == 0u) { clkOk = true; break; }
             IODelay(20);
         }
 
         if (clkOk) {
+            const uint32_t hwVer = b->qup3.va ? rd32(b->qup3.va, 0x04u) : 0x20050000u;
+            b->oversampling = (hwVer >= 0x20050000u) ? 16u : 32u;
             const uint32_t fwRev = rd32(b->se.va, kGeniFwRev);
             const uint32_t proto = (fwRev >> 8) & 0xffu;
             native_bt_stats[4] = fwRev;
             if (proto == 2u && fwRev != 0u && fwRev != 0xffffffffu) {
-                const uint32_t initClkSel = (!rcgUnlocked && dfs115Idx >= 0) ? (uint32_t)dfs115Idx : 0u;
-                const uint32_t initDiv    = rcgUnlocked ? 4u : ((dfs115Idx >= 0) ? dfs115Div : 10u);
-
+                // Full GENI UART FIFO setup matching Linux geni_se_init / qcom_geni_serial
+                wr32(b->se.va, kGeniSCmdCtrl, (1u << 1)); // S_ABORT any leftover read
+                IODelay(1000);
+                wr32(b->se.va, kGeniSeGsiEn, 0u);
+                wr32(b->se.va, kGeniMIrqClr, 0xffffffffu);
+                wr32(b->se.va, kGeniSIrqClr, 0xffffffffu);
+                wr32(b->se.va, kGeniDmaTxClr, 0xffffffffu);
+                wr32(b->se.va, kGeniDmaRxClr, 0xffffffffu);
                 wr32(b->se.va, kGeniCgc, rd32(b->se.va, kGeniCgc) | 0x7fu);
+                wr32(b->se.va, kGeniSeGsiCfg, rd32(b->se.va, kGeniSeGsiCfg) | 0xfu);
                 wr32(b->se.va, kGeniOutput, 0x7fu);
                 wr32(b->se.va, kGeniForceDef, 1u);
-                wr32(b->se.va, kGeniDmaMode, 0u);
+                wr32(b->se.va, kGeniSeIrqEn, rd32(b->se.va, kGeniSeIrqEn) | 0xfu);
+                wr32(b->se.va, kGeniDmaMode, rd32(b->se.va, kGeniDmaMode) & ~1u);
+                wr32(b->se.va, kGeniRxWm, 2u);
+                wr32(b->se.va, kGeniRxRfrWm, 14u);
+                wr32(b->se.va, kGeniMIrqEn, rd32(b->se.va, kGeniMIrqEn) | 0x31u);
+                wr32(b->se.va, kGeniSIrqEn, rd32(b->se.va, kGeniSIrqEn) | 0x21u);
                 wr32(b->se.va, kGeniTxPack0, 0x0000000fu);
                 wr32(b->se.va, kGeniTxPack1, 0u);
                 wr32(b->se.va, kGeniRxPack0, 0x0000000fu);
                 wr32(b->se.va, kGeniRxPack1, 0u);
+                wr32(b->se.va, kGeniTxCfg, 2u); // ignore CTS during initial 115200 ROM probe
+                wr32(b->se.va, kGeniTxParity, 0u);
+                wr32(b->se.va, kGeniRxCfg, 0u);
+                wr32(b->se.va, kGeniRxParity, 0u);
                 wr32(b->se.va, kGeniTxWord, 8u);
                 wr32(b->se.va, kGeniRxWord, 8u);
                 wr32(b->se.va, kGeniTxStop, 0u);
-                wr32(b->se.va, kGeniTxParity, 0u);
-                wr32(b->se.va, kGeniRxParity, 0u);
-                wr32(b->se.va, kGeniTxCfg, 2u); // ignore CTS during initial QCA_VER probe; re-enable CTS before TLV download
-                wr32(b->se.va, kGeniRxCfg, 0u);
                 wr32(b->se.va, kGeniRxStale, 160u);
-                wr32(b->se.va, kGeniRxWm, 1u);
-                wr32(b->se.va, kGeniRxRfrWm, 12u);
-                wr32(b->se.va, kGeniClkSel, initClkSel);
-                wr32(b->se.va, kGeniMClk, (initDiv << 4) | 1u);
-                wr32(b->se.va, kGeniSClk, (initDiv << 4) | 1u);
+                wr32(b->se.va, kGeniLoopback, 0u);
                 wr32(b->se.va, kGeniManualRfr, 0u);
-                wr32(b->se.va, kGeniSIrqClr, 0xffffffffu);
-                wr32(b->se.va, kGeniSCmd0, (1u << 27) | (1u << 7));
-
-                // Release bt_en HIGH, wait 100 ms, switch GPIOs 24..27 to func 1 (qup3_se5)
-                int rstHiRc = iceland_wcn_bt_reset ? iceland_wcn_bt_reset(true) : -38;
-                IOSleep(100);
-                for (unsigned g = 0; g < 4u; ++g) {
-                    uint32_t pull = (g == 1u) ? 1u : (g == 2u) ? 3u : 0u;
-                    wr32(b->tlmmPins.va, g * 0x1000u, (1u << 2) | pull);
+                if (!seSetBaud(b, 115200u)) {
+                    wr32(b->se.va, kGeniClkSel, 0u);
+                    wr32(b->se.va, kGeniMClk, (4u << 4) | 1u);
+                    wr32(b->se.va, kGeniSClk, (4u << 4) | 1u);
                 }
-                IOSleep(20);
-                uint8_t trash[32];
+                wr32(b->se.va, kGeniSCmd0, (1u << 27)); // UART_START_READ
+
+                // Release bt_en HIGH, wait 100 ms, switch GPIOs 24..27 to func 1 (qup3_se5, pulls: PD/PD/PU/PU)
+                const int rstHiRc = iceland_wcn_bt_reset ? iceland_wcn_bt_reset(true) : -38;
+                IOSleep(100);
+                static const uint32_t kPinPull[4] = { 1u, 1u, 3u, 3u };
+                for (unsigned g = 0; g < 4u; ++g) {
+                    wr32(b->tlmmPins.va, g * 0x1000u, (1u << 2) | kPinPull[g]);
+                }
+                IOSleep(10);
+                uint8_t trash[64];
                 (void)uartRxDrain(b->se.va, trash, sizeof(trash));
                 b->uartReady = true;
 
-                IOLog("iceland-bt: UART ready fw=0x%x rcg=(%x->%x unlk=%d) sel=%u div=%u dfs0_3=(%llu,%llu,%llu,%llu) dfs4_7=(%llu,%llu,%llu,%llu) wcn=%d rst=(%d,%d)\n",
-                      fwRev, rcgCfg0, rcgCfg1, rcgUnlocked ? 1 : 0, initClkSel, initDiv,
-                      (unsigned long long)dfsHz[0], (unsigned long long)dfsHz[1], (unsigned long long)dfsHz[2], (unsigned long long)dfsHz[3],
-                      (unsigned long long)dfsHz[4], (unsigned long long)dfsHz[5], (unsigned long long)dfsHz[6], (unsigned long long)dfsHz[7],
+                IOLog("iceland-bt: UART ready hw=0x%x osr=%u fw=0x%x ios=0x%08x unlk=%d wcn=%d rst=(%d,%d)\n",
+                      hwVer, b->oversampling, fwRev, rd32(b->se.va, kGeniIos), b->rcgUnlocked ? 1 : 0,
                       wcnRc, rstLoRc, rstHiRc);
 
-                // Step 1: QCA_READ_SOC_VERSION (01 00 fc 01 19)
-                static const uint8_t kQcaVer[5] = { 0x01u, 0x00u, 0xfcu, 0x01u, 0x19u };
+                // Step 1: HCI_Reset (with 0xfd IBS wake retry) + QCA_READ_SOC_VERSION (01 00 fc 01 19) at 115200
+                static const uint8_t kInitReset[4] = { 0x01u, 0x03u, 0x0cu, 0x00u };
+                static const uint8_t kIbsWake0[1]  = { 0xfdu };
+                static const uint8_t kQcaVer[5]    = { 0x01u, 0x00u, 0xfcu, 0x01u, 0x19u };
                 uint8_t rx[64] = {};
+                uartTxBytes(b->se.va, kInitReset, sizeof(kInitReset));
+                uint32_t r0 = waitHciEvent(b->se.va, rx, sizeof(rx), 200u);
+                if (r0 < 7u) {
+                    uartTxBytes(b->se.va, kIbsWake0, sizeof(kIbsWake0));
+                    IOSleep(10);
+                    (void)uartRxDrain(b->se.va, trash, sizeof(trash));
+                    uartTxBytes(b->se.va, kInitReset, sizeof(kInitReset));
+                    r0 = waitHciEvent(b->se.va, rx, sizeof(rx), 200u);
+                }
+                iceland_power_log("iceland-bt: ROM HCI_Reset @115200 rx=%u (%02x %02x %02x %02x %02x %02x %02x)\n",
+                                  r0, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6]);
+
+                memset(rx, 0, sizeof(rx));
                 uartTxBytes(b->se.va, kQcaVer, sizeof(kQcaVer));
                 uint32_t vN = waitHciEvent(b->se.va, rx, sizeof(rx), 400u);
-                // If initial div didn't match (e.g. RCG stayed at 19.2 MHz vs 7.3728 MHz), fallback div=10 / div=4
                 if (vN < 7u) {
-                    uint32_t altDiv = (initDiv == 4u) ? 10u : 4u;
-                    wr32(b->se.va, kGeniMClk, (altDiv << 4) | 1u);
-                    wr32(b->se.va, kGeniSClk, (altDiv << 4) | 1u);
+                    // Fallback probe with div=10 (19.2 MHz / 10 / 16 = 120000 baud) if RCG remained on XO
+                    wr32(b->se.va, kGeniMClk, (10u << 4) | 1u);
+                    wr32(b->se.va, kGeniSClk, (10u << 4) | 1u);
                     IOSleep(5);
+                    memset(rx, 0, sizeof(rx));
                     uartTxBytes(b->se.va, kQcaVer, sizeof(kQcaVer));
                     vN = waitHciEvent(b->se.va, rx, sizeof(rx), 400u);
+                    if (vN >= 7u) iceland_power_log("iceland-bt: NOTE ROM answered at XO fallback div=10!\n");
                 }
-                IOLog("iceland-bt: QCA_READ_SOC_VERSION rx=%u (%02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x)\n",
+                IOLog("iceland-bt: QCA_READ_SOC_VERSION @115200 rx=%u (%02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x)\n",
                       vN, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6],
                       rx[7], rx[8], rx[9], rx[10], rx[11], rx[12], rx[13], rx[14]);
 
                 if (vN >= 7u && rx[0] == 0x04u && rx[1] == 0x0eu && rx[4] == 0x00u && rx[5] == 0xfcu && rx[6] == 0x00u) {
-                    // CRITICAL: wait until root APFS + NGPUADD2 addon are mounted (native_gpu_addon_stage >= 1) BEFORE calling vnode_open!
+                    // Wait until root APFS + NGPUADD2 addon are mounted before calling vnode_open
                     while (__atomic_load_n(&native_gpu_addon_stage, __ATOMIC_ACQUIRE) < 1) {
                         IOSleep(100);
                     }
-                    // Helper: cleanly quiesce GENI secondary RX sequencer before changing RCG/M/S clocks, then restart it
-                    auto setUartRate = [&](uint32_t rcgSrc, uint32_t rcgM, uint32_t rcgN, uint32_t clkSel, uint32_t div) {
-                        wr32(b->se.va, kGeniSCmdCtrl, (1u << 2)); // S_CANCEL
-                        for (unsigned t = 0; t < 2000u && (rd32(b->se.va, kGeniStatus) & (1u << 12)); ++t) IODelay(5);
-                        if (rd32(b->se.va, kGeniStatus) & (1u << 12)) {
-                            wr32(b->se.va, kGeniSCmdCtrl, (1u << 1)); // S_ABORT
-                            for (unsigned t = 0; t < 2000u && (rd32(b->se.va, kGeniStatus) & (1u << 12)); ++t) IODelay(5);
-                        }
-                        uint8_t drop[64];
-                        (void)uartRxDrain(b->se.va, drop, sizeof(drop));
-                        if (rcgUnlocked) (void)programRcg(b->gccS5.va, rcgSrc, rcgM, rcgN);
-                        wr32(b->se.va, kGeniClkSel, clkSel);
-                        wr32(b->se.va, kGeniMClk, (div << 4) | 1u);
-                        wr32(b->se.va, kGeniSClk, (div << 4) | 1u);
-                        wr32(b->se.va, kGeniSIrqClr, 0xffffffffu);
-                        wr32(b->se.va, kGeniSCmd0, (1u << 27) | (1u << 7));
-                    };
 
-                    // Step 2: Keep initial verified 115200 UART (avoid PIO S_CANCEL which stalls GENI RX in v74-v76),
-                    // paired with 32 KiB zero-drop RX ring + hardware CTS/RTS flow control + tag 27 deep-sleep disabled!
+                    // Step 2: Switch both controller & host UART to 3.2 Mbps (required for smooth A2DP Bluetooth audio!)
                     uint8_t opBaudCode = kQcaBaud115200;
-                    wr32(b->se.va, kGeniTxCfg, 0u); // enable hardware CTS before TLV download
-                    (void)setUartRate;
-                    (void)dfs3mIdx;
-                    (void)dfs3mDiv;
-                    (void)initClkSel;
-                    (void)initDiv;
+                    if (switchBaud3200000(b)) {
+                        b->activeBaud = 3200000u;
+                        opBaudCode = kQcaBaud3200000;
+                    } else {
+                        iceland_power_log("iceland-bt: 3.2M switch failed, falling back to 115200\n");
+                        (void)seSetBaud(b, 115200u);
+                        wr32(b->se.va, kGeniTxCfg, 0u);
+                        b->activeBaud = 115200u;
+                        opBaudCode = kQcaBaud115200;
+                    }
 
                     // Step 3: Load brhbtfw20.tlv & brhbtnv20.bin from NGPUADD2 unpacked VFS (/private/var/ngpu/firmware/bt/)
                     auto loadVfsFile = [](const char *path, uint8_t **outBuf, uint32_t *outLen) -> int {
@@ -603,8 +798,8 @@ void btWorker(void *arg, wait_result_t) {
                     const uint64_t tDl0 = nowMs();
                     uint8_t *patchBuf = nullptr, *nvmBuf = nullptr;
                     uint32_t patchLen = 0, nvmLen = 0;
-                    int pRc = loadVfsFile("/private/var/ngpu/firmware/bt/brhbtfw20.tlv", &patchBuf, &patchLen);
-                    int nRc = (pRc == 0) ? loadVfsFile("/private/var/ngpu/firmware/bt/brhbtnv20.bin", &nvmBuf, &nvmLen) : -1;
+                    const int pRc = loadVfsFile("/private/var/ngpu/firmware/bt/brhbtfw20.tlv", &patchBuf, &patchLen);
+                    const int nRc = (pRc == 0) ? loadVfsFile("/private/var/ngpu/firmware/bt/brhbtnv20.bin", &nvmBuf, &nvmLen) : -1;
                     iceland_power_log("iceland-bt: VFS fw load patch=(rc=%d,%u B) nvm=(rc=%d,%u B)\n", pRc, patchLen, nRc, nvmLen);
 
                     uint32_t patchSegs = 0, nvmSegs = 0;
@@ -613,11 +808,12 @@ void btWorker(void *arg, wait_result_t) {
                     if (pRc == 0 && patchBuf && patchLen > 4u) {
                         patchOk = sendTlvBlob(b->se.va, patchBuf, patchLen, false, patchSegs, patchSt);
                         iceland_power_log("iceland-bt: TLV patch brhbtfw20.tlv ok=%d segs=%u st=0x%02x ms=%llu\n",
-                                patchOk ? 1 : 0, patchSegs, patchSt, (unsigned long long)(nowMs() - tDl0));
+                                          patchOk ? 1 : 0, patchSegs, patchSt, (unsigned long long)(nowMs() - tDl0));
                     }
                     if (patchOk && nRc == 0 && nvmBuf && nvmLen > 4u) {
-                        // Patch NVM tag 17 (EDL_TAG_ID_HCI: keep IBS clear + set active baud)
-                        // AND tag 27 (EDL_TAG_ID_DEEP_SLEEP: disable deep sleep so WCN786x stays awake on UART!)
+                        IOSleep(10);
+                        // Patch NVM tag 17 (EDL_TAG_ID_HCI: keep IBS clear + set active operating baud 3.2M)
+                        // AND tag 27 (EDL_TAG_ID_DEEP_SLEEP: disable deep sleep so WCN786x stays awake on UART)
                         uint32_t off = 4u;
                         bool patched17 = false, patched27 = false;
                         while (off + 12u <= nvmLen) {
@@ -626,84 +822,75 @@ void btWorker(void *arg, wait_result_t) {
                             memcpy(&tlen, nvmBuf + off + 2u, 2u);
                             if (off + 12u + tlen > nvmLen) break;
                             if (tid == 17u && tlen >= 2u) {
-                                nvmBuf[off + 12u + 0u] &= (uint8_t)~0x80u; // keep IBS clear
-                                nvmBuf[off + 12u + 1u] = opBaudCode;       // active baud (leave data[2]=0x22 untouched!)
+                                nvmBuf[off + 12u + 0u] &= (uint8_t)~0x80u;
+                                nvmBuf[off + 12u + 1u] = opBaudCode;
                                 patched17 = true;
                             } else if (tid == 27u && tlen >= 1u) {
-                                nvmBuf[off + 12u + 0u] &= (uint8_t)~0x01u; // disable DEEP SLEEP (no IBS wake needed)
+                                nvmBuf[off + 12u + 0u] &= (uint8_t)~0x01u;
                                 patched27 = true;
                             }
                             off += 12u + tlen;
                         }
-                        nvmOk = sendTlvBlob(b->se.va, nvmBuf, nvmLen, false, nvmSegs, nvmSt);
+                        nvmOk = sendTlvBlob(b->se.va, nvmBuf, nvmLen, true, nvmSegs, nvmSt);
                         iceland_power_log("iceland-bt: TLV nvm brhbtnv20.bin ok=%d segs=%u st=0x%02x p17=%d p27=%d totalMs=%llu\n",
-                                nvmOk ? 1 : 0, nvmSegs, nvmSt, patched17 ? 1 : 0, patched27 ? 1 : 0, (unsigned long long)(nowMs() - tDl0));
+                                          nvmOk ? 1 : 0, nvmSegs, nvmSt, patched17 ? 1 : 0, patched27 ? 1 : 0,
+                                          (unsigned long long)(nowMs() - tDl0));
                     }
                     if (patchBuf) IOFree(patchBuf, patchLen);
                     if (nvmBuf) IOFree(nvmBuf, nvmLen);
 
-                    // Step 5: Drain trailing TLV/VSE boot events until quiet for 150ms (up to 1.5s), then HCI_Reset + LocalVer + BD_ADDR!
+                    // Step 4: Disable WCN786x SoC debug logging, then HCI_Reset + LocalVersion + BD_ADDR
                     if (patchOk && nvmOk) {
-                        IOSleep(300);
-                        unsigned quietMs = 0u;
-                        for (unsigned ms = 0; ms < 1500u && quietMs < 150u; ms += 20u) {
-                            uint32_t got = 0u;
-                            while (uartRxDrain(b->se.va, trash, sizeof(trash)) > 0u) got++;
-                            if (got > 0u) quietMs = 0u;
-                            else quietMs += 20u;
-                            IOSleep(20);
-                        }
+                        IOSleep(100);
+                        disableSocLogging(b->se.va);
+                        (void)uartRxDiscardMs(b->se.va, 80u);
+
                         static const uint8_t kHciReset[4]   = { 0x01u, 0x03u, 0x0cu, 0x00u };
                         static const uint8_t kReadLocalV[4] = { 0x01u, 0x01u, 0x10u, 0x00u };
                         static const uint8_t kReadBdAddr[4] = { 0x01u, 0x09u, 0x10u, 0x00u };
                         bool resetOk = false;
-                        uint32_t rN = 0;
                         for (unsigned attempt = 0; attempt < 8u && !resetOk; ++attempt) {
                             while (uartRxDrain(b->se.va, trash, sizeof(trash)) > 0u) {}
                             uartTxBytes(b->se.va, kHciReset, sizeof(kHciReset));
                             for (unsigned ev = 0; ev < 20u; ++ev) {
                                 memset(rx, 0, sizeof(rx));
-                                rN = waitHciEvent(b->se.va, rx, sizeof(rx), 600u);
-                                if (ev < 4u || (rN >= 7u && rx[1] == 0x0eu)) {
-                                    iceland_power_log("iceland-bt: post-FW HCI_Reset try=%u ev=%u rx=%u (%02x %02x %02x %02x %02x %02x %02x)\n",
-                                            attempt, ev, rN, rx[0], rx[1], rx[2], rx[3], rx[4], rx[5], rx[6]);
-                                }
+                                const uint32_t rN = waitHciEvent(b->se.va, rx, sizeof(rx), 600u);
                                 if (rN >= 7u && rx[0] == 0x04u && rx[1] == 0x0eu && rx[4] == 0x03u && rx[5] == 0x0cu && rx[6] == 0x00u) {
                                     resetOk = true;
                                     break;
                                 }
                                 if (rN == 0u) break;
                             }
-                            if (!resetOk) IOSleep(150);
+                            if (!resetOk) IOSleep(100);
                         }
                         if (resetOk) {
                             b->fwLoaded = true;
                             native_bt_stats[0] = 3u;
-                            IOSleep(80);
+                            IOSleep(40);
                             while (uartRxDrain(b->se.va, trash, sizeof(trash)) > 0u) {}
                             auto waitCmdComplete = [&](uint8_t opLo, uint8_t opHi, uint8_t *out, uint32_t cap, uint32_t ms) -> uint32_t {
                                 for (unsigned ev = 0; ev < 20u; ++ev) {
                                     memset(out, 0, cap);
-                                    uint32_t n = waitHciEvent(b->se.va, out, cap, ms);
+                                    const uint32_t n = waitHciEvent(b->se.va, out, cap, ms);
                                     if (n >= 7u && out[0] == 0x04u && out[1] == 0x0eu && out[4] == opLo && out[5] == opHi) return n;
                                     if (n == 0u) break;
                                 }
                                 return 0u;
                             };
                             uartTxBytes(b->se.va, kReadLocalV, sizeof(kReadLocalV));
-                            uint32_t lvN = waitCmdComplete(0x01u, 0x10u, rx, sizeof(rx), 800u);
+                            const uint32_t lvN = waitCmdComplete(0x01u, 0x10u, rx, sizeof(rx), 800u);
                             iceland_power_log("iceland-bt: LIVE BT LocalVersion rx=%u hci=0x%02x lmp=0x%02x mfg=0x%02x%02x\n",
-                                    lvN, rx[7], rx[10], rx[12], rx[11]);
+                                              lvN, rx[7], rx[10], rx[12], rx[11]);
 
                             uint8_t mac[6] = { 0x78u, 0x55u, 0x00u, 0x01u, 0x5au, 0xadu };
                             (void)uartRxDrain(b->se.va, trash, sizeof(trash));
                             uartTxBytes(b->se.va, kReadBdAddr, sizeof(kReadBdAddr));
-                            uint32_t bdN = waitCmdComplete(0x09u, 0x10u, rx, sizeof(rx), 800u);
+                            const uint32_t bdN = waitCmdComplete(0x09u, 0x10u, rx, sizeof(rx), 800u);
                             if (bdN >= 13u && rx[6] == 0x00u) {
                                 for (unsigned i = 0; i < 6u; ++i) mac[i] = rx[12u - i];
                             }
                             iceland_power_log("iceland-bt: LIVE WCN786x BT READY! baud=%u bdaddr=%02x:%02x:%02x:%02x:%02x:%02x\n",
-                                    b->activeBaud, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                                              b->activeBaud, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
                             publishBluetoothService(b, mac, b->activeBaud);
                         }
                     }
@@ -712,35 +899,51 @@ void btWorker(void *arg, wait_result_t) {
         }
     }
 
-    qbt_transport_boot_result(0, "wcn786x-brhbtfw20", b->activeBaud);
-
-    // Enable real hardware CTS/RTS flow control for the live H4 bridge so ACL/HID/SCO bursts never drop bytes!
+    // Configure hardware CTS/RTS flow control and attach QUP3 SE5 UART18 IRQ (GIC SPI 587 = INTID 619)
     if (b->uartReady) {
+        wr32(b->se.va, kGeniRxWm, 2u);
+        wr32(b->se.va, kGeniRxStale, 160u);
         wr32(b->se.va, kGeniRxRfrWm, 8u);
-        wr32(b->se.va, kGeniTxCfg, 0u);     // honor WCN786x CTS!
+        wr32(b->se.va, kGeniTxCfg, 0u);     // honor WCN786x CTS
         wr32(b->se.va, kGeniManualRfr, 0u); // hardware RTS auto-flow
         b->rtsPaused = false;
+
+        wr32(b->se.va, kGeniSeIrqEn, 0u);
+        const uint32_t sEn = rd32(b->se.va, kGeniSIrqEn) | kSIrqRxMask;
+        wr32(b->se.va, kGeniSIrqEn, sEn);
+        uint32_t spiRb = 0;
+        uint64_t spiRouter = 0;
+        if (rd32(b->se.va, kGeniSeIrqEn) == 0u && (rd32(b->se.va, kGeniSIrqEn) & kSIrqRxMask) == kSIrqRxMask &&
+            armcpu_spi_attach && armcpu_spi_attach(kBtIntid, false, btUartIrq, b, &spiRb, &spiRouter) == 0) {
+            b->irqAttached = true;
+            iceland_power_log("iceland-bt: UART18 IRQ attached (INTID %u, rb=0x%x, S_IRQ_EN=0x%08x)\n",
+                              kBtIntid, spiRb, sEn);
+        } else {
+            iceland_power_log("iceland-bt: UART18 IRQ not attached (polling fallback)\n");
+        }
     }
 
-    // Live zero-drop, hardware-flow-controlled H4 HCI bridge between /dev/cu.BLTH (macOS bluetoothd) and WCN786x UART
-    uint8_t txBuf[256];
+    qbt_transport_boot_result(0, "wcn786x-brhbtfw20", b->activeBaud);
+
+    // Live zero-drop, interrupt-driven, hardware-flow-controlled H4 HCI bridge between /dev/cu.BLTH and WCN786x UART
+    uint8_t txBuf[1024];
     uint64_t txTotal = 0, rxTotal = 0, lastStatMs = nowMs();
     for (;;) {
-        int pr = __atomic_exchange_n(&b->powerReq, 0, __ATOMIC_ACQ_REL);
+        const int pr = __atomic_exchange_n(&b->powerReq, 0, __ATOMIC_ACQ_REL);
         if (pr != 0) {
             iceland_power_log("iceland-bt: BlueTool powerReq=%d fwLoaded=%d baud=%u\n", pr, b->fwLoaded ? 1 : 0, b->activeBaud);
             qbt_transport_power_result(pr > 0, 0, "wcn786x-brhbtfw20", b->activeBaud);
         }
         bool activeWork = false;
         if (b->uartReady) {
-            // 1. Drain hardware RX FIFO into our 8 KiB software staging ring
+            // 1. Drain hardware RX FIFO into our 32 KiB software staging ring
             if (uartRxDrainToRing(b) > 0u) activeWork = true;
 
-            // 2. Deliver staged RX bytes to /dev/cu.BLTH without EVER discarding unaccepted bytes
+            // 2. Deliver staged RX bytes to /dev/cu.BLTH without discarding unaccepted bytes
             while (b->rxLen > 0u) {
                 uint32_t contig = BtCtx::kRxRingCap - b->rxHead;
                 if (contig > b->rxLen) contig = b->rxLen;
-                uint32_t taken = qbt_transport_receive(b->rxRing + b->rxHead, contig);
+                const uint32_t taken = qbt_transport_receive(b->rxRing + b->rxHead, contig);
                 if (taken == 0u) {
                     b->rxBackp++;
                     break;
@@ -755,23 +958,40 @@ void btWorker(void *arg, wait_result_t) {
                 b->rtsPaused = false;
             }
 
-            // 3. Transmit pending HCI commands/ACL frames from bluetoothd (continuously draining RX while sending!)
-            uint32_t txN = qbt_transport_tx_take(txBuf, sizeof(txBuf));
+            // 3. Transmit pending HCI commands/ACL/A2DP frames (up to 1024 B per transfer, draining RX concurrently)
+            const uint32_t txN = qbt_transport_tx_take(txBuf, sizeof(txBuf));
             if (txN > 0u) {
                 (void)uartTxBytes(b->se.va, txBuf, txN, b);
                 txTotal += txN;
                 activeWork = true;
             }
         }
-        if (nowMs() - lastStatMs >= 15000ULL) {
+        if (nowMs() - lastStatMs >= 30000ULL) {
             lastStatMs = nowMs();
-            iceland_power_log("iceland-bt: H4 bridge active=%d fw=%d baud=%u tx=%llu rx=%llu rxQ=%u(max=%u) bp=%llu err=%llu\n",
-                    qbt_transport_active() ? 1 : 0, b->fwLoaded ? 1 : 0, b->activeBaud,
-                    (unsigned long long)txTotal, (unsigned long long)rxTotal,
-                    b->rxLen, b->rxMaxLen, (unsigned long long)b->rxBackp, (unsigned long long)b->lineErrs);
+            iceland_power_log("iceland-bt: H4 bridge active=%d fw=%d baud=%u irq=%d(%llu) tx=%llu rx=%llu rxQ=%u(max=%u) bp=%llu err=%llu\n",
+                              qbt_transport_active() ? 1 : 0, b->fwLoaded ? 1 : 0, b->activeBaud,
+                              b->irqAttached ? 1 : 0, (unsigned long long)b->irqCount,
+                              (unsigned long long)txTotal, (unsigned long long)rxTotal,
+                              b->rxLen, b->rxMaxLen, (unsigned long long)b->rxBackp, (unsigned long long)b->lineErrs);
         }
         if (!activeWork) {
-            btWaitMs(b, 1u);
+            if (b->uartReady && b->irqAttached && !b->rtsPaused && b->rxLen == 0u) {
+                const uint32_t st = rd32(b->se.va, kGeniSIrqSt) & rd32(b->se.va, kGeniSIrqEn);
+                if (st & ~kSIrqErrMask) {
+                    wr32(b->se.va, kGeniSIrqClr, st & ~kSIrqErrMask);
+                }
+                if ((st & kSIrqErrMask) != 0u || (rd32(b->se.va, kGeniRxFifoSt) & 0x01ffffffu) != 0u ||
+                    qbt_transport_tx_pending() != 0u) {
+                    continue;
+                }
+                wr32(b->se.va, kGeniSeIrqEn, kSeIrqS);
+                if ((rd32(b->se.va, kGeniRxFifoSt) & 0x01ffffffu) == 0u && qbt_transport_tx_pending() == 0u) {
+                    btWaitMs(b, 50u);
+                }
+                wr32(b->se.va, kGeniSeIrqEn, 0u);
+            } else {
+                btWaitMs(b, 1u);
+            }
         }
     }
 }

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8850P (OPD2513 / iceland) DPU 13.0 zero-copy direct scanout via Display SMMU context bank.
-// Ported cleanly from mzakamin-hub/UniXNU-iceland (bsd/dev/hakios_iceland_dpu.c) for IOKit linking.
+// Adapted for IOKit linking on SM8850P / OPD2513.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
 #include <kern/task.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#include "dp/iceland_dp_link.h"
 
 extern "C" {
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -19,6 +23,16 @@ bool iceland_dpu_faulted(void);
 uint32_t iceland_dpu_panel_iova(void);
 bool iceland_dpu_refresh_probe(void);
 bool iceland_dpu_refresh(uint32_t *frame, uint64_t *since_ns, uint32_t *since_q16);
+typedef int (*dpo_prep_t)(void *ctx, const struct iceland_dp_link *l, uint64_t *pages, uint32_t max, uint32_t *count);
+typedef void (*dpo_plug_t)(void *ctx, int on);
+uint32_t iceland_dpout_max_width(void);
+void iceland_dpout_start(void);
+int iceland_dpout_register(void *ctx, dpo_prep_t prep, dpo_plug_t plug);
+int iceland_dpout_set_mode(uint32_t index);
+void iceland_dpu_dpout_quiesce(void);
+uint32_t iceland_dpout_direct_map(uint32_t slot, IOMemoryDescriptor *memory, uint64_t bytes);
+bool iceland_dpout_direct_flip(uint32_t iova, uint32_t stride);
+bool iceland_dpout_flushed(void);
 }
 
 namespace {
@@ -44,6 +58,11 @@ constexpr uint32_t kAsid       = 0x2du;
 constexpr uint32_t kSlotBase   = 0x80000000u;
 constexpr uint32_t kSlotBytes  = 32u << 20;
 constexpr uint32_t kSlots      = 4u;
+constexpr uint32_t kDpoIova    = kSlotBase + kSlots * kSlotBytes; // 0x88000000 (2 x 32 MiB DP-out window)
+constexpr uint32_t kDpoHalf    = 32u << 20;
+constexpr uint32_t kDpoL3      = (2u * kDpoHalf) >> 21;           // 32 L3 tables = 64 MiB
+
+static void dpoKill(int how);
 
 inline uint64_t leafEntry(uint64_t pa) {
     return (pa & 0xfffffffff000ULL) | 3ULL | (1ULL << 10) | (2ULL << 8) | (3ULL << 6) | (1ULL << 11) | (3ULL << 53);
@@ -82,7 +101,7 @@ struct DpuState {
     uintptr_t ptVa = 0;
     uint64_t ptPa = 0;
     uint32_t bank = 0, panel = 0, stride = 0, height = 0, flushMask = kFlushBits;
-    uint32_t panelL3 = 0, faults = 0;
+    uint32_t panelL3 = 0, dpL3 = 0, faults = 0;
     bool live = false, va64 = false, tried = false;
     uint32_t found[8] = {};
     uint32_t ufs[4] = {};
@@ -208,7 +227,9 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
     const uint64_t panelBytes = (uint64_t)stride * height;
     gDpu.panelL3 = (uint32_t)((((gDpu.panel & 0x1fffffu) + panelBytes) + 0x1fffffu) >> 21);
     const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
-    const uint32_t nPages = 3u + slotL3 + gDpu.panelL3;
+    uint32_t dpoBits = 0;
+    gDpu.dpL3 = (PE_parse_boot_argn("icedp_out", &dpoBits, sizeof dpoBits) && dpoBits != 0u) ? kDpoL3 : 0u;
+    const uint32_t nPages = 3u + slotL3 + gDpu.dpL3 + gDpu.panelL3;
     const size_t totalBytes = (size_t)nPages * 0x1000u;
 
     gDpu.ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -233,11 +254,14 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
     for (uint32_t k = 0; k < slotL3; ++k) {
         ptTable(1)[((kSlotBase >> 21) & 0x1ffu) + k] = ptTablePa(3u + k) | 3ULL;
     }
+    for (uint32_t k = 0; k < gDpu.dpL3; ++k) {
+        ptTable(1)[((kDpoIova >> 21) & 0x1ffu) + k] = ptTablePa(3u + slotL3 + k) | 3ULL;
+    }
     for (uint32_t k = 0; k < gDpu.panelL3; ++k) {
-        ptTable(2)[((gDpu.panel >> 21) & 0x1ffu) + k] = ptTablePa(3u + slotL3 + k) | 3ULL;
+        ptTable(2)[((gDpu.panel >> 21) & 0x1ffu) + k] = ptTablePa(3u + slotL3 + gDpu.dpL3 + k) | 3ULL;
     }
     {
-        uint64_t *l3 = ptTable(3u + slotL3);
+        uint64_t *l3 = ptTable(3u + slotL3 + gDpu.dpL3);
         const uint32_t first = (gDpu.panel >> 12) & 0x1ffu;
         for (uint64_t off = 0; off < panelBytes; off += 0x1000ULL) {
             l3[first + (off >> 12)] = leafEntry(gDpu.panel + off);
@@ -305,6 +329,7 @@ extern "C" bool iceland_dpu_faulted(void) {
     iceland_power_log("icedpu: SMMU FAULT #%u FSR=%08x FAR=%08x%08x: reverting to GOP\n",
                       gDpu.faults, fsr, rd(gDpu.cb.va, 0x64u), rd(gDpu.cb.va, 0x60u));
     gDpu.live = false;
+    dpoKill(1);
     (void)pipesToPanel(true);
     bankBack();
     return true;
@@ -409,4 +434,595 @@ extern "C" bool iceland_dpu_refresh(uint32_t *frame, uint64_t *since_ns, uint32_
     }
     *frame = rd(gRr.intf.va, gRr.frames + kIntfFrames);
     return true;
+}
+
+// ---- SM8850P DPU 13.0 DP-out second scanout pipe (DMA0 -> LM_4 -> PP_4 -> INTF_0 on CTL_1) ----
+namespace {
+constexpr uint32_t kDpoTopStatus = 0x1014u;
+constexpr uint32_t kDpoTopClear  = 0x1018u;
+constexpr uint32_t kDpoUnder     = (1u << 24);
+constexpr uint32_t kDpoIntf0     = 0x18e000u;
+constexpr uint32_t kDpoVig0      = 0x2c000u;
+constexpr uint32_t kDpoMaxW      = 2560u;
+constexpr uint32_t kDpoJournal   = 112u;
+constexpr uint32_t kDpoPages     = 8192u;
+
+inline uint32_t dpoCtl(uint32_t n) { return 0x20000u + n * 0x1000u; }
+inline uint32_t dpoDma(uint32_t n) { return 0x98000u + n * 0x9000u; }
+inline uint32_t dpoLm(uint32_t n)  { return 0x104000u + n * 0x8000u; }
+
+constexpr uint8_t kDpoDmaFlush[4] = { 11u, 12u, 24u, 25u };
+constexpr uint8_t kDpoLmFlush[8]  = { 6u, 7u, 8u, 9u, 10u, 20u, 21u, 27u };
+
+struct DpoState {
+    uint32_t bits = 0, pipe = 0, lm = 4u;
+    bool tested = false;
+    IOLock *mtx = nullptr;
+    struct iceland_dp_link l = {}, n = {};
+    volatile uint32_t hw = 0, killed = 0, plugged = 0;
+    uint32_t seq = 0, failedSeq = 0, half = 0, lastFrame = 0, under = 0, flipFrame = 0;
+    uint64_t onAt = 0, testUntil = 0, sayAt = 0;
+    uint32_t jn = 0, jo[kDpoJournal] = {}, jv[kDpoJournal] = {};
+    IOBufferMemoryDescriptor *testBuf = nullptr;
+    uint64_t *pages = nullptr;
+    uint32_t census[13] = {};
+    void *ctx = nullptr;
+    dpo_prep_t prep = nullptr;
+    dpo_plug_t plug = nullptr;
+};
+
+DpoState *gDpo = nullptr;
+
+struct DpoTiming {
+    uint32_t hsync, vper, vpw, dhctl, dvs, dve, avs, ave, pol, cfg2, ddhctl, fetch;
+};
+
+void dpoComputeTiming(const struct iceland_dp_mode *m, uint32_t wide, DpoTiming *t) {
+    uint32_t w = m->hdisplay, hfp = m->hfp, hsw = m->hsync, hbp = m->hbp;
+    uint32_t h = m->vdisplay, vfp = m->vfp, vsw = m->vsync, vbp = m->vbp;
+    if (wide) {
+        hbp += hfp; hfp = 0;
+        vbp += vfp; vfp = 0;
+        w >>= 1; hbp >>= 1; hsw >>= 1;
+    }
+    const uint32_t hper = hsw + hbp + w + hfp;
+    const uint32_t vper = vsw + vbp + h + vfp;
+    const uint32_t hs = hbp + hsw;
+    const uint32_t dvs = (vsw + vbp) * hper + hsw + hbp;
+    const uint32_t dve = (vper - vfp) * hper - 1u - hfp;
+
+    t->hsync  = (hper << 16) | hsw;
+    t->vper   = vper * hper;
+    t->vpw    = vsw * hper;
+    t->dhctl  = ((hs + w - 1u) << 16) | hs;
+    t->dvs    = t->avs = dvs;
+    t->dve    = dve;
+    t->ave    = dvs + h * hper - 1u;
+    t->pol    = ((uint32_t)m->vsync_neg << 1) | m->hsync_neg;
+    t->cfg2   = (1u << 4) | (wide ? 1u : 0u);
+    t->ddhctl = ((hs + w - 1u) << 16) | hs;
+    t->fetch  = 0u;
+    if (vbp + vsw < 24u) {
+        const uint32_t need = 24u - (vbp + vsw);
+        const uint32_t lines = vfp < need ? vfp : need;
+        t->fetch = lines ? (vper - lines) * hper + 1u : 0u;
+    }
+}
+
+inline uint32_t dpoFlushBits() {
+    return (1u << kDpoDmaFlush[gDpo->pipe]) | (1u << kDpoLmFlush[gDpo->lm]) | (1u << 17) | (1u << 31);
+}
+
+void dpoWrite(uint32_t off, uint32_t v) {
+    DpoState *o = gDpo;
+    const uint32_t was = rd(gDpu.mdss.va, off);
+    uint32_t i = 0;
+    for (; i < o->jn && o->jo[i] != off; ++i) {}
+    if (i == o->jn) {
+        if (o->jn == kDpoJournal) {
+            iceland_power_log("icedpo: journal full: %05x not written\n", off);
+            return;
+        }
+        o->jo[i] = off;
+        o->jv[i] = was;
+        o->jn++;
+    }
+    wr(gDpu.mdss.va, off, v);
+}
+
+void dpoUndo(bool verbose) {
+    DpoState *o = gDpo;
+    uint32_t bad = 0, n = o->jn;
+    for (uint32_t i = o->jn; i-- > 0;) {
+        wr(gDpu.mdss.va, o->jo[i], o->jv[i]);
+        if (rd(gDpu.mdss.va, o->jo[i]) != o->jv[i]) {
+            bad++;
+        }
+    }
+    o->jn = 0;
+    wr(gDpu.mdss.va, dpoCtl(1) + 0x110u, 1u);
+    wr(gDpu.mdss.va, dpoCtl(1) + 0x18u, dpoFlushBits());
+    if (verbose) {
+        iceland_power_log("icedpo: undo: %u words restored (%u readback diff); ctl1 flushed\n", n, bad);
+    }
+}
+
+uint32_t dpoMap(uint32_t half, const uint64_t *pages, uint32_t count) {
+    if (!gDpu.live || gDpu.dpL3 == 0u || count > kDpoHalf / 0x1000u) return 0u;
+    const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
+    uint64_t *l3 = ptTable(3u + slotL3) + half * (kDpoHalf / 0x1000u);
+    for (uint32_t i = 0; i < kDpoHalf / 0x1000u; ++i) {
+        l3[i] = (i < count && pages) ? leafEntry(pages[i]) : 0ULL;
+    }
+    cleanRange(reinterpret_cast<uintptr_t>(l3), (kDpoHalf / 0x1000u) * 8u);
+    tlbAll();
+    return kDpoIova + half * kDpoHalf;
+}
+
+void dpoCensus(const char *when, bool compare) {
+    static constexpr uint32_t kOff[13] = {
+        0x20014u, 0x200f4u, 0x20130u, 0x2012cu, 0x200fcu,
+        0x104004u, 0x10c004u, 0x114004u, 0x11c004u,
+        0x18f000u, 0x190000u, 0x18f25cu, 0x19025cu
+    };
+    uint32_t v[13];
+    bool same = true;
+    for (uint32_t i = 0; i < 13u; ++i) {
+        v[i] = rd(gDpu.mdss.va, kOff[i]);
+        same = same && (v[i] == gDpo->census[i]);
+    }
+    iceland_power_log("icedpo: panel %s: ctl0 top=%08x intf=%x layer=%x pipe=%x fetch=%x; intf1/2 en=%x/%x%s\n",
+                      when, v[0], v[1], v[2], v[3], v[4], v[9], v[10],
+                      !compare ? "" : same ? " (unchanged)" : " (CHANGED)");
+    if (!compare) memcpy(gDpo->census, v, sizeof(v));
+}
+
+bool dpoBusy() {
+    DpoState *o = gDpo;
+    for (uint32_t c = 0; c < 6u; ++c) {
+        const uint32_t b = dpoCtl(c);
+        const uint32_t intf  = rd(gDpu.mdss.va, b + 0xf4u);
+        const uint32_t layer = rd(gDpu.mdss.va, b + 0x130u);
+        const uint32_t pipe  = rd(gDpu.mdss.va, b + 0x12cu);
+        const uint32_t fetch = rd(gDpu.mdss.va, b + 0xfcu);
+        if (intf == ~0u || (intf & 1u) || (layer & (1u << o->lm)) ||
+            ((pipe | fetch) & (1u << o->pipe)) ||
+            (c == 1u && (intf | layer | pipe | fetch) != 0u)) {
+            iceland_power_log("icedpo: REFUSED: ctl%u intf=%x layer=%x pipe=%x fetch=%x (need INTF_0, LM_%u, DMA%u, ctl1 idle)\n",
+                              c, intf, layer, pipe, fetch, o->lm, o->pipe);
+            return true;
+        }
+    }
+    if (rd(gDpu.mdss.va, kDpoIntf0) & 1u) {
+        iceland_power_log("icedpo: REFUSED: INTF_0 timing engine already running\n");
+        return true;
+    }
+    return false;
+}
+
+void dpoFreeTest() {
+    DpoState *o = gDpo;
+    if (o->testBuf) {
+        (void)dpoMap(0, nullptr, 0);
+        o->testBuf->complete();
+        o->testBuf->release();
+        o->testBuf = nullptr;
+    }
+}
+
+uint32_t dpoPattern(uint32_t w, uint32_t h) {
+    static constexpr uint32_t kBars[8] = {
+        0xffffffffu, 0xffffff00u, 0xff00ffffu, 0xff00ff00u,
+        0xffff00ffu, 0xffff0000u, 0xff0000ffu, 0xff000000u
+    };
+    DpoState *o = gDpo;
+    const uint64_t bytes = (uint64_t)w * h * 4ULL;
+    const size_t allocBytes = static_cast<size_t>((bytes + 0xfffULL) & ~0xfffULL);
+    dpoFreeTest();
+    o->testBuf = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut, allocBytes, 0x1000u);
+    if (!o->testBuf || o->testBuf->prepare() != kIOReturnSuccess) {
+        if (o->testBuf) { o->testBuf->release(); o->testBuf = nullptr; }
+        return 0u;
+    }
+    uint32_t *px = reinterpret_cast<uint32_t *>(o->testBuf->getBytesNoCopy());
+    if (!px) { dpoFreeTest(); return 0u; }
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t g = x * 255u / (w > 1u ? w - 1u : 1u);
+            px[(uint64_t)y * w + x] = (x < 8u || y < 8u || x >= w - 8u || y >= h - 8u) ? 0xffffffffu :
+                (y < (h * 3u) / 4u) ? kBars[(x * 8u) / w] : (0xff000000u | (g << 16) | (g << 8) | g);
+        }
+    }
+    cleanRange(reinterpret_cast<uintptr_t>(px), static_cast<size_t>(bytes));
+    uint32_t n = 0;
+    for (uint64_t off = 0; off < bytes && n < kDpoPages; off += 0x1000ULL) {
+        IOByteCount segLen = 0;
+        const uint64_t pa = o->testBuf->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+        if (!pa) { dpoFreeTest(); return 0u; }
+        o->pages[n++] = pa;
+    }
+    return n;
+}
+
+bool dpoStart(uint32_t half, uint32_t count) {
+    DpoState *o = gDpo;
+    const struct iceland_dp_mode *m = &o->l.modes[o->l.chosen];
+    const uint32_t w = m->hdisplay, h = m->vdisplay;
+    const uint32_t size = (h << 16) | w;
+    const uint32_t sb = dpoDma(o->pipe), r0 = sb + 0x1000u, lm = dpoLm(o->lm), c1 = dpoCtl(1), in = kDpoIntf0;
+    DpoTiming t = {};
+
+    if (w > kDpoMaxW || (uint64_t)w * h * 4ULL > kDpoHalf || m->interlaced || count < ((uint64_t)w * h * 4ULL) / 0x1000ULL) {
+        iceland_power_log("icedpo: REFUSED: %ux%u%s (max %u wide, <= 32 MiB; %u pages)\n",
+                          w, h, m->interlaced ? "i" : "", kDpoMaxW, count);
+        return false;
+    }
+    dpoComputeTiming(m, o->l.wide_bus, &t);
+    iceland_power_log("icedpo: start %ux%u@%u.%03u %ukHz%s DMA%u->LM_%u->PP_%u->INTF_0 CTL_1 (%s @ 0x%x)\n",
+                      w, h, m->vrefresh_mhz / 1000u, m->vrefresh_mhz % 1000u, m->pclk_khz,
+                      o->l.wide_bus ? " wide" : "", o->pipe, o->lm, o->lm,
+                      half ? "desktop" : "pattern", kDpoIova + half * kDpoHalf);
+    if (!gDpu.live || gDpu.dpL3 == 0u) {
+        iceland_power_log("icedpo: REFUSED: display SMMU bank not live (need dpu-direct=1 and icedp_out)\n");
+        return false;
+    }
+    if (dpoBusy()) return false;
+    dpoCensus("before", false);
+
+    const uint32_t iova = dpoMap(half, o->pages, count);
+    if (iova == 0u) return false;
+
+    // SSPP DMA<n> REC0
+    dpoWrite(sb + 0x10u, 0u);
+    for (uint32_t q = 0x28u; q <= 0x38u; q += 4u) {
+        dpoWrite(sb + q, rd(gDpu.mdss.va, kDpoVig0 + q));
+    }
+    dpoWrite(r0 + 0x00u, 0x000236ffu); // XRGB8888
+    dpoWrite(r0 + 0x04u, 0x03020001u); // BGRA unpack
+    dpoWrite(r0 + 0x08u, 0x80000000u); // PE_OVERRIDE
+    dpoWrite(r0 + 0x14u, size);
+    dpoWrite(r0 + 0x18u, 0u);
+    dpoWrite(r0 + 0x1cu, size);
+    dpoWrite(r0 + 0x20u, 0u);
+    dpoWrite(r0 + 0x24u, 0u);
+    dpoWrite(r0 + 0x28u, 0u);
+    dpoWrite(r0 + 0x40u, 0u);
+    dpoWrite(r0 + 0x44u, 0u);
+    dpoWrite(r0 + 0x4cu, iova);
+    dpoWrite(r0 + 0x50u, 0u);
+    dpoWrite(r0 + 0x54u, 0u);
+    dpoWrite(r0 + 0x58u, 0u);
+    dpoWrite(r0 + 0x5cu, w * 4u);
+    dpoWrite(r0 + 0x60u, 0u);
+    dpoWrite(r0 + 0x78u, rd(gDpu.mdss.va, kRec0[0] + 0x78u));
+
+    // LM_4..7 stage 0
+    dpoWrite(lm + 0x00u, rd(gDpu.mdss.va, lm) & ~(1u << 31));
+    dpoWrite(lm + 0x04u, size);
+    dpoWrite(lm + 0x14u, 0xc0c0u);
+    dpoWrite(lm + 0x1cu, 0u);
+    dpoWrite(lm + 0x20u, 0u);
+    dpoWrite(lm + 0x40u, 0x100u);
+    dpoWrite(lm + 0x44u, 0xc000u | o->pipe);
+    dpoWrite(lm + 0x48u, 0x03ff0000u);
+    for (uint32_t s = 1u; s <= 10u; ++s) {
+        if (rd(gDpu.mdss.va, lm + 0x44u + s * 0x30u) != 0xc0c0u) {
+            dpoWrite(lm + 0x44u + s * 0x30u, 0xc0c0u);
+        }
+    }
+
+    // INTF_0 timing engine + PINGPONG mux
+    dpoWrite(in + 0x08u, t.hsync);
+    dpoWrite(in + 0x0cu, t.vper);
+    dpoWrite(in + 0x14u, t.vpw);
+    dpoWrite(in + 0x3cu, t.dhctl);
+    dpoWrite(in + 0x1cu, t.dvs);
+    dpoWrite(in + 0x24u, t.dve);
+    dpoWrite(in + 0x40u, t.dhctl);
+    dpoWrite(in + 0x2cu, t.avs);
+    dpoWrite(in + 0x34u, t.ave);
+    dpoWrite(in + 0x44u, 0u);
+    dpoWrite(in + 0x48u, 0xffu);
+    dpoWrite(in + 0x4cu, 0u);
+    dpoWrite(in + 0x50u, t.pol);
+    dpoWrite(in + 0xa8u, 3u);
+    if (t.fetch) dpoWrite(in + 0x170u, t.fetch);
+    dpoWrite(in + 0x04u, (rd(gDpu.mdss.va, in + 0x04u) & ~(1u << 31)) | (1u << 29) | (1u << 30) | (t.fetch ? (1u << 31) : 0u));
+    dpoWrite(in + 0x90u, 0x213fu);
+    dpoWrite(in + 0x60u, t.cfg2);
+    dpoWrite(in + 0x64u, t.ddhctl);
+    dpoWrite(in + 0x68u, 0u);
+    dpoWrite(in + 0x25cu, (rd(gDpu.mdss.va, in + 0x25cu) & ~0xfu) | o->lm);
+
+    // CTL_1 flush + INTF_0 enable
+    dpoWrite(c1 + 0x14u, 0xfu << 28);
+    dpoWrite(c1 + 0xf4u, 1u);
+    dpoWrite(c1 + 0xfcu, 1u << o->pipe);
+    dpoWrite(c1 + 0x12cu, 1u << o->pipe);
+    dpoWrite(c1 + 0x130u, 1u << o->lm);
+    wr(gDpu.mdss.va, c1 + 0x110u, 1u);
+    wr(gDpu.mdss.va, c1 + 0x18u, dpoFlushBits());
+
+    const uint32_t f0 = rd(gDpu.mdss.va, in + 0xacu);
+    wr(gDpu.mdss.va, in, 1u);
+    o->hw = 1u;
+    o->half = half;
+    o->onAt = mach_absolute_time();
+    o->sayAt = 0ULL;
+    iceland_dp_stream(true);
+
+    uint32_t ms = 0;
+    for (; ms < 100u && (rd(gDpu.mdss.va, c1 + 0x18u) & dpoFlushBits()); ++ms) IOSleep(1);
+    iceland_power_log("icedpo: ON flush=%08x (%ums) frames=%u->%u top=%08x fsr=%08x\n",
+                      rd(gDpu.mdss.va, c1 + 0x18u), ms, f0, rd(gDpu.mdss.va, in + 0xacu),
+                      rd(gDpu.mdss.va, kDpoTopStatus), rd(gDpu.cb.va, 0x58u));
+    dpoCensus("after start", true);
+    return true;
+}
+
+bool dpoFlip(uint32_t half, uint32_t count) {
+    DpoState *o = gDpo;
+    const uint32_t bit = 1u << kDpoDmaFlush[o->pipe];
+    const uint32_t c1 = dpoCtl(1);
+    const uint32_t iova = dpoMap(half, o->pages, count);
+    if (iova == 0u) return false;
+    dpoWrite(dpoDma(o->pipe) + 0x1000u + 0x4cu, iova);
+    wr(gDpu.mdss.va, c1 + 0x18u, bit);
+    uint32_t ms = 0;
+    for (; ms < 100u && (rd(gDpu.mdss.va, c1 + 0x18u) & bit); ++ms) IOSleep(1);
+    iceland_power_log("icedpo: flip -> 0x%x %s (%ums)\n", iova,
+                      (rd(gDpu.mdss.va, c1 + 0x18u) & bit) ? "NOT latched" : "latched", ms);
+    o->half = half;
+    return true;
+}
+
+void dpoOff(bool quiet) {
+    DpoState *o = gDpo;
+    if (!o || !o->hw) return;
+    o->hw = 0u;
+    if (!quiet) iceland_dp_stream(false);
+    const uint32_t f0 = rd(gDpu.mdss.va, kDpoIntf0 + 0xacu);
+    wr(gDpu.mdss.va, kDpoIntf0, 0u);
+    for (int i = 0; i < 60 && rd(gDpu.mdss.va, kDpoIntf0 + 0xacu) == f0; ++i) IODelay(1000);
+    dpoUndo(!quiet);
+    (void)dpoMap(0, nullptr, 0);
+    (void)dpoMap(1, nullptr, 0);
+    if (!quiet) dpoCensus("after undo", true);
+}
+
+static void dpoKill(int how) {
+    DpoState *o = gDpo;
+    if (!o) return;
+    if (how == 2) {
+        IOLockLock(o->mtx);
+        if (o->plugged && o->plug) {
+            o->plug(o->ctx, 0);
+            o->plugged = 0u;
+        }
+        dpoOff(false);
+        o->killed = 1u;
+        IOLockUnlock(o->mtx);
+        return;
+    }
+    if (o->hw) {
+        wr(gDpu.mdss.va, kDpoIntf0, 0u);
+        if (how == 1) dpoOff(true);
+    }
+    if (how == 1) o->killed = 1u;
+}
+
+void dpoWatch() {
+    DpoState *o = gDpo;
+    const uint64_t now = mach_absolute_time();
+    uint64_t ns = 0;
+    if (!o->hw || now < o->sayAt) return;
+    absolutetime_to_nanoseconds(now - o->onAt, &ns);
+    const uint32_t s = static_cast<uint32_t>(ns / 1000000000ULL);
+    const uint32_t f = rd(gDpu.mdss.va, kDpoIntf0 + 0xacu);
+    const uint32_t top = rd(gDpu.mdss.va, kDpoTopStatus);
+    const uint32_t iintr = rd(gDpu.mdss.va, kDpoIntf0 + 0x1c0u);
+    const bool underSeen = ((top & kDpoUnder) != 0u) || ((iintr & 1u) != 0u);
+    iceland_power_log("icedpo: %us frames=%u(+%u) line=%u ctl1_flush=%08x iintr=%08x under=%s fsr=%08x\n",
+                      s, f, f - o->lastFrame, rd(gDpu.mdss.va, kDpoIntf0 + 0xb0u),
+                      rd(gDpu.mdss.va, dpoCtl(1) + 0x18u), iintr,
+                      underSeen ? "SEEN" : "no", rd(gDpu.cb.va, 0x58u));
+    if (top & kDpoUnder) {
+        wr(gDpu.mdss.va, kDpoTopClear, kDpoUnder);
+        o->under++;
+    }
+    if (iintr & 1u) {
+        wr(gDpu.mdss.va, kDpoIntf0 + 0x1c8u, 1u);
+        o->under++;
+    }
+    o->lastFrame = f;
+    nanoseconds_to_absolutetime(s < 10u ? 1000000000ULL : s < 60u ? 10000000000ULL : 60000000000ULL, &ns);
+    o->sayAt = now + ns;
+}
+
+bool dpoDisplay(bool start) {
+    DpoState *o = gDpo;
+    uint32_t count = 0;
+    if (!o->prep || o->prep(o->ctx, &o->l, o->pages, kDpoPages, &count) != 0 || count == 0u) {
+        iceland_power_log("icedpo: second display refused mode %u\n", o->l.chosen);
+        return false;
+    }
+    if (!(start ? dpoStart(1, count) : dpoFlip(1, count))) return false;
+    if (o->plug) o->plug(o->ctx, 1);
+    o->plugged = 1u;
+    iceland_power_log("icedpo: second display hot-plug 1\n");
+    return true;
+}
+
+void dpoThread(void *, wait_result_t) {
+    DpoState *o = gDpo;
+    for (;;) {
+        IOSleep(100);
+        (void)iceland_dp_get_link(&o->n);
+        const bool want = o->n.up && o->n.n_modes && o->n.n_modes <= ICELAND_DP_MODES && o->n.chosen < o->n.n_modes;
+        const uint64_t now = mach_absolute_time();
+        IOLockLock(o->mtx);
+        if (o->killed) {
+            if (o->plugged && o->plug) { o->plug(o->ctx, 0); o->plugged = 0u; }
+            dpoOff(false);
+            dpoFreeTest();
+            IOLockUnlock(o->mtx);
+            iceland_power_log("icedpo: stopped for this boot\n");
+            thread_terminate(current_thread());
+            return;
+        }
+        if (o->hw && (!want || o->n.seq != o->seq || !gDpu.live)) {
+            iceland_power_log("icedpo: link %s (seq %u->%u): unplug & stop\n",
+                              want ? "changed" : "down", o->seq, o->n.seq);
+            if (o->plugged && o->plug) { o->plug(o->ctx, 0); o->plugged = 0u; }
+            dpoOff(false);
+            dpoFreeTest();
+        }
+        if (!o->hw && want && o->n.seq != o->failedSeq) {
+            bool ok = false, tried = true;
+            memcpy(&o->l, &o->n, sizeof(o->l));
+            o->seq = o->l.seq;
+            iceland_power_log("icedpo: link seq=%u %ux%ukHz max_pclk=%ukHz wide=%u modes=%u chosen=%u\n",
+                              o->l.seq, o->l.lanes, o->l.rate_khz, o->l.max_pclk_khz,
+                              o->l.wide_bus, o->l.n_modes, o->l.chosen);
+            if ((o->bits & 2u) && !o->tested) {
+                const struct iceland_dp_mode *m = &o->l.modes[o->l.chosen];
+                const uint32_t n = dpoPattern(m->hdisplay, m->vdisplay);
+                o->tested = true;
+                ok = (n != 0u) && dpoStart(0, n);
+                uint64_t dt = 0;
+                nanoseconds_to_absolutetime((o->bits & 1u) ? 10000000000ULL : 0ULL, &dt);
+                o->testUntil = (o->bits & 1u) ? (now + dt) : UINT64_MAX;
+            } else if ((o->bits & 1u) && o->prep) {
+                ok = dpoDisplay(true);
+            } else {
+                tried = false;
+            }
+            if (!ok && tried) {
+                dpoFreeTest();
+                o->failedSeq = o->seq;
+                iceland_power_log("icedpo: start failed; waiting for next link change\n");
+            }
+        }
+        if (o->hw && o->half == 0u && (o->bits & 1u) && o->prep && now >= o->testUntil) {
+            if (!dpoDisplay(false)) o->testUntil = UINT64_MAX;
+            else dpoFreeTest();
+        }
+        dpoWatch();
+        IOLockUnlock(o->mtx);
+    }
+}
+}  // namespace
+
+extern "C" uint32_t iceland_dpout_max_width(void) {
+    return kDpoMaxW;
+}
+
+extern "C" void iceland_dpout_start(void) {
+    uint32_t bits = 0, pipe = 0, lm = 4u;
+    if (gDpo != nullptr || !PE_parse_boot_argn("icedp_out", &bits, sizeof(bits)) || bits == 0u) return;
+    (void)PE_parse_boot_argn("icedp_out_pipe", &pipe, sizeof(pipe));
+    (void)PE_parse_boot_argn("icedp_out_lm", &lm, sizeof(lm));
+    if ((bits & 3u) == 0u || pipe > 3u || lm < 4u || lm > 7u) {
+        iceland_power_log("icedpo: invalid args bits=%u pipe=%u lm=%u\n", bits, pipe, lm);
+        return;
+    }
+    DpoState *o = static_cast<DpoState *>(IOMalloc(sizeof(DpoState)));
+    if (!o) return;
+    memset(o, 0, sizeof(*o));
+    o->pages = static_cast<uint64_t *>(IOMalloc(kDpoPages * sizeof(uint64_t)));
+    o->mtx = IOLockAlloc();
+    if (!o->pages || !o->mtx) {
+        iceland_power_log("icedpo: OOM\n");
+        return;
+    }
+    memset(o->pages, 0, kDpoPages * sizeof(uint64_t));
+    o->bits = bits & 3u;
+    o->pipe = pipe;
+    o->lm = lm;
+    gDpo = o;
+    iceland_power_log("icedpo: armed icedp_out=%u DMA%u->LM_%u->PP_%u->INTF_0 CTL_1 window=0x%x (2x32MiB)\n",
+                      o->bits, pipe, lm, lm, kDpoIova);
+    thread_t th = nullptr;
+    if (kernel_thread_start(dpoThread, nullptr, &th) == KERN_SUCCESS && th) {
+        thread_deallocate(th);
+    }
+}
+
+extern "C" int iceland_dpout_register(void *ctx, dpo_prep_t prep, dpo_plug_t plug) {
+    if (gDpo == nullptr) iceland_dpout_start();
+    if (gDpo == nullptr || !(gDpo->bits & 1u)) return -1;
+    IOLockLock(gDpo->mtx);
+    gDpo->ctx = ctx;
+    gDpo->prep = prep;
+    gDpo->plug = plug;
+    IOLockUnlock(gDpo->mtx);
+    return 0;
+}
+
+extern "C" int iceland_dpout_set_mode(uint32_t index) {
+    const int r = gDpo ? iceland_dp_set_mode(index) : -1;
+    iceland_power_log("icedpo: set_mode(%u) -> %d\n", index, r);
+    return r;
+}
+
+extern "C" void iceland_dpu_dpout_quiesce(void) {
+    dpoKill(2);
+}
+
+extern "C" uint32_t iceland_dpout_direct_map(uint32_t slot, IOMemoryDescriptor *memory, uint64_t bytes) {
+    static constexpr uint32_t kDpoDirSlots = 4u;
+    static constexpr uint32_t kDpoDirPages = 2048u; // 8 MiB per slot inside Half 0 (4 * 8 MiB = 32 MiB exact; covers 1920x1080 = 7.91 MiB)
+    if (!gDpo || !gDpu.live || gDpu.dpL3 == 0u || slot >= kDpoDirSlots) return 0u;
+    const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
+    uint64_t *l3 = ptTable(3u + slotL3) + slot * kDpoDirPages;
+    if (!memory) {
+        for (uint32_t i = 0; i < kDpoDirPages; ++i) l3[i] = 0ULL;
+        cleanRange(reinterpret_cast<uintptr_t>(l3), kDpoDirPages * 8u);
+        tlbAll();
+        return 0u;
+    }
+    const uint32_t need = static_cast<uint32_t>((bytes + 0xfffULL) >> 12);
+    if (!gDpo->hw || need == 0u || need > kDpoDirPages) return 0u;
+    uint32_t n = 0;
+    for (IOByteCount off = 0; off < bytes && n < need; ) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 0xfffULL) || !segLen) return 0u;
+        for (IOByteCount at = 0; at < segLen && off + at < bytes && n < need; at += 0x1000u) {
+            l3[n++] = leafEntry(pa + at);
+        }
+        off += segLen;
+    }
+    if (n < need) return 0u;
+    for (uint32_t i = n; i < kDpoDirPages; ++i) l3[i] = 0ULL;
+    cleanRange(reinterpret_cast<uintptr_t>(l3), kDpoDirPages * 8u);
+    tlbAll();
+    return kDpoIova + slot * (kDpoDirPages * 0x1000u);
+}
+
+extern "C" bool iceland_dpout_direct_flip(uint32_t iova, uint32_t stride) {
+    DpoState *o = gDpo;
+    if (!o || !o->hw || !gDpu.live) return false;
+    if (iova == 0u) {
+        const struct iceland_dp_mode *m = &o->l.modes[o->l.chosen];
+        iova = kDpoIova + kDpoHalf;
+        stride = m->hdisplay * 4u;
+    }
+    if (stride == 0u) return false;
+    const uint32_t r0 = dpoDma(o->pipe) + 0x1000u;
+    const uint32_t bit = (1u << kDpoDmaFlush[o->pipe]) | (1u << 17);
+    o->flipFrame = rd(gDpu.mdss.va, kDpoIntf0 + 0xacu);
+    wr(gDpu.mdss.va, r0 + 0x4cu, iova);
+    wr(gDpu.mdss.va, r0 + 0x5cu, stride);
+    wr(gDpu.mdss.va, dpoCtl(1) + 0x18u, bit);
+    return true;
+}
+
+extern "C" bool iceland_dpout_flushed(void) {
+    DpoState *o = gDpo;
+    if (!o || !o->hw || !gDpu.live) return true;
+    const uint32_t bit = (1u << kDpoDmaFlush[o->pipe]) | (1u << 17);
+    if ((rd(gDpu.mdss.va, dpoCtl(1) + 0x18u) & bit) != 0u) return false;
+    return rd(gDpu.mdss.va, kDpoIntf0 + 0xacu) != o->flipFrame;
 }
