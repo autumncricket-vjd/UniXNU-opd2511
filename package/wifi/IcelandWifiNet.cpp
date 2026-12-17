@@ -39,7 +39,6 @@ extern "C" {
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
-#include "IcelandWifiPbkdf2.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -750,17 +749,14 @@ int apple80211(bool set, apple80211req &rq) {
         for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; }
         keyLength = 64;
       } else if (hasKey && a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63) {
-        // cipher 10: passphrase -> derive 32-byte WPA2-PSK PMK in kernel via PBKDF2-HMAC-SHA1(4096)
-        uint8_t pmk[32];
-        iceland_wpa2_pmk(reinterpret_cast<const char *>(a.key), a.key_length, a.ssid, a.ssid_length, pmk);
-        for (int i = 0; i < 32; i++) { pass[2 * i] = hex[pmk[i] >> 4]; pass[2 * i + 1] = hex[pmk[i] & 15]; }
-        memset(pmk, 0, sizeof pmk);
-        keyLength = 64;
+        // cipher 10: pass raw passphrase straight to wpa_supplicant so WPA3-SAE and WPA2/WPA3 hotspots work
+        memcpy(pass, a.key, a.key_length);
+        keyLength = a.key_length;
       }
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
       __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
-      log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u -> pmk=%u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, keyLength);
+      log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u -> key=%u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher, keyLength);
       gKeyed = hasKey; int r = nw_wifi_connect(a.ssid, a.ssid_length, hasBssid ? a.bssid : nullptr, hasKey ? pass : nullptr, hasKey ? keyLength : 0);
       if (!r) sheng_wifi_wake();
       else { gAssocResult = kAssocFailed; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
@@ -1082,7 +1078,7 @@ void trafficLog(void *, wait_result_t) {
           static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
     }
     if (st.state != NW_STA_UP) continue;
-    check_input(); if (second % 10 == 0) log_traffic();
+    check_input(); if (second % 30 == 0) log_traffic();
   }
 }
 
