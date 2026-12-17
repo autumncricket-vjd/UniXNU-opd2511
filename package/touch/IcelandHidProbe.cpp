@@ -20,8 +20,10 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
+extern "C" void iceland_mtp_static_init(void) __asm__("__GLOBAL__sub_I_IcelandMtpDevice.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *iceland_mtp_allocate(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -159,6 +161,7 @@ void hidWorker(void *, wait_result_t) {
         return;
     }
     native_hid_static_init();
+    iceland_mtp_static_init();
     native_hid_input_meta_status = OSMetaClass::postModLoad(handle);
     if (native_hid_input_meta_status != 0) {
         iceland_power_log("iceland-hid: postModLoad failed status=0x%x\n", (unsigned)native_hid_input_meta_status);
@@ -198,9 +201,10 @@ void hidWorker(void *, wait_result_t) {
     iceland_power_log("iceland-hid: NativeHidInput(combined) started=%u parent=%s\n",
                       started ? 1u : 0u, resource ? "IOHIDResource" : "IOResources");
 
-    unsigned split = 0, touchHid = 0;
+    unsigned split = 0, touchHid = 0, mtpOn = 1;
     PE_parse_boot_argn("touch-split", &split, sizeof split);
     PE_parse_boot_argn("touch-hid", &touchHid, sizeof touchHid);
+    PE_parse_boot_argn("icetouch_mtp", &mtpOn, sizeof mtpOn);
     if (started && split == 1u && touchHid == 1u) {
         IOService *touch = native_hid_touch_allocate();
         bool tok = touch && touch->init() && touch->attach(parent) && touch->start(parent);
@@ -212,6 +216,22 @@ void hidWorker(void *, wait_result_t) {
             }
         }
         iceland_power_log("iceland-hid: NativeHidTouch(split) started=%u\n", tok ? 1u : 0u);
+    }
+    if (started && touchHid == 1u && mtpOn != 0u) {
+        IOService *mtp = iceland_mtp_allocate();
+        IOService *mtpParent = IOService::getResourceService();
+        bool mok = false;
+        if (mtp && mtpParent && mtp->init()) {
+            mtp->setProperty("Built-In", kOSBooleanTrue);
+            mok = mtp->attach(mtpParent) && mtp->start(mtpParent);
+            if (mok) {
+                mtp->registerService();
+            } else {
+                mtp->detach(mtpParent);
+            }
+        }
+        OSSafeReleaseNULL(mtp);
+        iceland_power_log("iceland-hid: IcelandMtpDevice(2+ finger trackpad) started=%u\n", mok ? 1u : 0u);
     }
 
     OSSafeReleaseNULL(resource);

@@ -18,6 +18,8 @@ extern "C" {
 
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_input_boost(uint32_t ms) __attribute__((weak_import));
+bool iceland_mtp_active(void) __attribute__((weak_import));
+void iceland_mtp_feed(uint16_t mask, const uint16_t x[10], const uint16_t y[10]) __attribute__((weak_import));
 void iceland_touch_sleep(bool asleep);
 extern volatile int native_hid_input_results[8] __attribute__((weak_import));
 extern const uint8_t iceland_touch_fw[];
@@ -103,13 +105,14 @@ void publishFingers(const struct nvt_finger fingers[NVT_MAX_FINGERS], unsigned c
     // OPD2513 NT36536 reports native portrait 10x sub-pixel coords: X in 0..23999, Y in 0..33919
     // (verified from live.dts panel-coords=<0x5dc0 0x8480>, Android getevent -p, and stock ko).
     // Note: FWINFO b[4..7] swaps to 33920x24000 due to tx_rx_num_exchange_support; always use panel-coords.
+    static bool sMtpSession = false;
     const uint32_t rawMaxX = TB_PANEL_X_MAX;  // 24000
     const uint32_t rawMaxY = TB_PANEL_Y_MAX;  // 33920
     if (count > 10u) count = 10u;
-    uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&native_touch_seq, seq + 1u, __ATOMIC_RELEASE);
-    native_touch_count = count;
+
     uint32_t firstHx = 0, firstHy = 0;
+    int tmpHx[10] = {}, tmpHy[10] = {}, tmpIds[10] = {};
+    uint16_t mtpMask = 0, mtpX[10] = {}, mtpY[10] = {};
     for (unsigned i = 0; i < count; ++i) {
         uint32_t rx = fingers[i].x;
         uint32_t ry = fingers[i].y;
@@ -145,14 +148,58 @@ void publishFingers(const struct nvt_finger fingers[NVT_MAX_FINGERS], unsigned c
         uint32_t hy = (uint32_t)((uint64_t)ly * (kNativeHidMaxY - 1u) / (landMaxY - 1u));
         if (hx >= kNativeHidMaxX) hx = kNativeHidMaxX - 1u;
         if (hy >= kNativeHidMaxY) hy = kNativeHidMaxY - 1u;
-        native_touch_xs[i]  = (int)hx;
-        native_touch_ys[i]  = (int)hy;
-        native_touch_ids[i] = (int)fingers[i].id;
+        tmpHx[i]  = (int)hx;
+        tmpHy[i]  = (int)hy;
+        tmpIds[i] = (int)fingers[i].id;
         if (i == 0u) { firstHx = hx; firstHy = hy; }
+
+        // NT36536 finger IDs are 1..10 -> 0..9 slot index for MTCompactV7 (0..32767).
+        const unsigned slot = (fingers[i].id > 0u && fingers[i].id <= 10u) ? (unsigned)(fingers[i].id - 1u) : i;
+        if (slot < 10u) {
+            uint32_t mx = (uint32_t)((uint64_t)lx * 32767u / (landMaxX - 1u));
+            uint32_t my = (uint32_t)((uint64_t)ly * 32767u / (landMaxY - 1u));
+            if (mx > 32767u) mx = 32767u;
+            if (my > 32767u) my = 32767u;
+            mtpMask |= (uint16_t)(1u << slot);
+            mtpX[slot] = (uint16_t)mx;
+            mtpY[slot] = (uint16_t)my;
+        }
     }
-    __atomic_store_n(&native_touch_seq, seq + 2u, __ATOMIC_RELEASE);
     if (outFirstHx) *outFirstHx = firstHx;
     if (outFirstHy) *outFirstHy = firstHy;
+
+    // Route 2+ finger gestures to the built-in Apple multitouch trackpad device (IcelandMtpDevice)
+    // while keeping 1-finger touch on the digitizer untouched.
+    const bool mtpReady = (&iceland_mtp_active && iceland_mtp_active() && &iceland_mtp_feed);
+    if (mtpReady) {
+        if (!sMtpSession && count >= 2u) {
+            sMtpSession = true;
+            // Lift any held single finger on the digitizer before the trackpad takes over.
+            uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_RELAXED);
+            __atomic_store_n(&native_touch_seq, seq + 1u, __ATOMIC_RELEASE);
+            native_touch_count = 0u;
+            __atomic_store_n(&native_touch_seq, seq + 2u, __ATOMIC_RELEASE);
+            void (*fn)(void *) = __atomic_load_n(&gTouchSinkFn, __ATOMIC_ACQUIRE);
+            if (fn) fn(gTouchSinkCtx);
+        }
+        if (sMtpSession) {
+            iceland_mtp_feed(mtpMask, mtpX, mtpY);
+            if (count == 0u) sMtpSession = false;
+            return;
+        }
+    } else if (sMtpSession) {
+        sMtpSession = false;
+    }
+
+    uint32_t seq = __atomic_load_n(&native_touch_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&native_touch_seq, seq + 1u, __ATOMIC_RELEASE);
+    native_touch_count = count;
+    for (unsigned i = 0; i < count; ++i) {
+        native_touch_xs[i]  = tmpHx[i];
+        native_touch_ys[i]  = tmpHy[i];
+        native_touch_ids[i] = tmpIds[i];
+    }
+    __atomic_store_n(&native_touch_seq, seq + 2u, __ATOMIC_RELEASE);
     void (*fn)(void *) = __atomic_load_n(&gTouchSinkFn, __ATOMIC_ACQUIRE);
     if (fn) fn(gTouchSinkCtx);
 }
