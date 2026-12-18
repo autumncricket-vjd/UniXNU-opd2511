@@ -925,7 +925,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
     nanoseconds_to_absolutetime(25ull * NSEC_PER_SEC, &bootBwTicks);
     __atomic_store_n(&gDcvsBootEndTicks, mach_absolute_time() + bootBwTicks, __ATOMIC_RELEASE);
     const uint32_t standbyLvl = (topMax >= 5u) ? 5u : topMax;   // L5 = 342 MHz gentle wake standby
-    const uint32_t uiFloorLvl = (topMax >= 12u) ? 12u : topMax; // L12 = 646 MHz smooth 120Hz Liquid Glass drag/UI floor
+    const uint32_t uiFloorLvl = (topMax >= 12u) ? 12u : topMax; // L12 = 646 MHz LPM UI cap
+    const uint32_t uiDragFloorLvl = (topMax >= 15u) ? 15u : topMax; // L15 = 902 MHz smooth 120Hz Liquid Glass SYSMEM floor
     const uint32_t start = topMax >= 5u ? 5u : 1u;
     uint32_t cur = minLevel > start ? minLevel : start;
     gDcvsLevel = cur;
@@ -942,7 +943,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
           ihf_gpu_levels[minLevel].khz / 1000, ihf_gpu_levels[topMax].khz / 1000, ihf_gpu_levels[cur].khz / 1000);
     uint64_t gentleWakeTicks = 0, uiBurstTicks = 0;
     nanoseconds_to_absolutetime(48ull * NSEC_PER_MSEC, &gentleWakeTicks);
-    nanoseconds_to_absolutetime(200ull * NSEC_PER_MSEC, &uiBurstTicks);
+    nanoseconds_to_absolutetime(260ull * NSEC_PER_MSEC, &uiBurstTicks);
     uint64_t lastBusy = gpuDcvsBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, wakeUntil = 0, uiBurstUntil = 0;
     uint32_t down = 0, hold = 0;
@@ -1037,9 +1038,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
         if (submitted != lastSubmitted) {
             if (lastSubmitT) {
                 absolutetime_to_nanoseconds(t - lastSubmitT, &sinceSubmit);
-                if (sinceSubmit <= 32ull * NSEC_PER_MSEC) {
-                    // Continuous multi-frame compositing (>30 fps: window drag, scroll, gesture, mouse/touch):
-                    // latch smooth 120 Hz UI floor + high DDR BW for 200 ms, while 1 Hz idle ticks never trigger it.
+                if (sinceSubmit <= 45ull * NSEC_PER_MSEC) {
+                    // Continuous multi-frame compositing (>22 fps: window drag, scroll, gesture, mouse/touch):
+                    // latch smooth 120 Hz UI floor + full DDR BW for 260 ms, while 1 Hz idle ticks never trigger it.
                     uiBurstUntil = t + uiBurstTicks;
                 } else {
                     // Cold single frame (e.g. clock tick / 1 Hz dashboard redraw): modest 342 MHz wake only.
@@ -1108,14 +1109,15 @@ static void gpuDcvsThread(void *, wait_result_t) {
         const bool inputActive = (t < __atomic_load_n(&gGpuInputBoostUntil, __ATOMIC_ACQUIRE));
         const bool uiActive = inputActive || uiBurstActive;
         uint32_t floor = minLevel;
-        if (uiActive && uiFloorLvl > floor) floor = uiFloorLvl;
+        const uint32_t activeUiLvl = lpmOn ? uiFloorLvl : uiDragFloorLvl;
+        if (uiActive && activeUiLvl > floor) floor = activeUiLvl;
         else if (t < wakeUntil && standbyLvl > floor) floor = standbyLvl;
         if (floor > top) floor = top;
         const uint64_t curHz = uint64_t(ihf_gpu_levels[cur].khz) * 1000;
         const uint64_t need = busyNs * curHz * 2 / ns;
-        runNs = busyPct >= 55u ? runNs + ns : 0;
+        runNs = busyPct >= 45u ? runNs + ns : 0;
         uint32_t want = cur;
-        if (busyPct >= 75u || runNs >= 24ull * NSEC_PER_MSEC) {
+        if (busyPct >= 60u || runNs >= 16ull * NSEC_PER_MSEC) {
             want = top;
         } else {
             const uint32_t up = gpuDcvsLevelFor(need * 120 / 100, top);
@@ -1140,8 +1142,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
         const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
         uint32_t minBw = 3u;
         if (lastGpuT < 960 && lastBattT < 445) {
-            if (!lpmOn && (smoothBusy >= 35u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for heavy 3D / heavy blur
-            else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s smooth 120Hz Liquid Glass / LPM cap
+            if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
+            else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
         }
         if (want != cur || bootBwExpired || minBw != prevMinBw) {
             if (gpuDcvsVote(want, minBw)) {

@@ -13,3 +13,4 @@ iceland-dynamic-unixnu-gpt.patch
 iceland-vmm-hide-appleid.patch
 iceland-bootb-switch.patch
 iceland-pm-lowpowermode.patch
+iceland-shutdown-watchdog.patch
