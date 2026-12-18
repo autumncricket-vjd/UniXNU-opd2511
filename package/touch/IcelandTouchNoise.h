@@ -11,7 +11,8 @@
 
 #define ICELAND_TNOISE_FLOOD    7u    // >= 7 simultaneous contacts -> charger common-mode flood
 #define ICELAND_TNOISE_COOL_MS  120u  // ms to suppress frames after a flood burst
-#define ICELAND_TNOISE_JUMP_PX  900u  // impossible single-frame displacement (raw panel coords)
+#define ICELAND_TNOISE_JUMP_PX  5500u // impossible single-frame displacement (10x sub-pixel raw coords = 550 physical px)
+#define ICELAND_TNOISE_JUMP_MAX 3u    // accept real displacement after 3 consecutive frames instead of lifting
 #define ICELAND_TNOISE_MAX_ID   10u   // NT36536 finger IDs 1..10
 
 enum iceland_tnoise_action {
@@ -35,6 +36,7 @@ struct iceland_tnoise {
     uint16_t prev_y[ICELAND_TNOISE_MAX_ID + 1u];
     uint8_t  prev_down[ICELAND_TNOISE_MAX_ID + 1u];
     uint8_t  had_down;
+    uint8_t  jump_streak;
 };
 
 static inline void iceland_tnoise_reset(struct iceland_tnoise *s) {
@@ -43,6 +45,7 @@ static inline void iceland_tnoise_reset(struct iceland_tnoise *s) {
 
 static inline enum iceland_tnoise_action iceland_tnoise_drop_or_lift(struct iceland_tnoise *s) {
     memset(s->prev_down, 0, sizeof(s->prev_down));
+    s->jump_streak = 0u;
     if (s->had_down) {
         s->had_down = 0u;
         return ICELAND_TNOISE_LIFT;
@@ -72,11 +75,16 @@ static inline enum iceland_tnoise_action iceland_tnoise_frame(
         // Clean 0-contact frame passes through so any held state finishes lifting.
         memset(s->prev_down, 0, sizeof(s->prev_down));
         s->had_down = 0u;
+        s->jump_streak = 0u;
         return ICELAND_TNOISE_PASS;
     }
 
     // 3. Impossible single-frame coordinate jump while tracking existing finger(s).
+    // Hold the touch down (DROP) for 1-2 glitch frames instead of lifting mid-drag;
+    // if the finger remains at the new position for ICELAND_TNOISE_JUMP_MAX frames,
+    // accept it smoothly as a genuine rapid swipe or post-stall catch-up.
     if (count > 0u) {
+        bool jumped = false;
         for (unsigned i = 0u; i < count; ++i) {
             const uint8_t id = pts[i].id;
             if (id < 1u || id > ICELAND_TNOISE_MAX_ID) continue;
@@ -88,11 +96,22 @@ static inline enum iceland_tnoise_action iceland_tnoise_frame(
                     ? (uint32_t)(pts[i].y - s->prev_y[id])
                     : (uint32_t)(s->prev_y[id] - pts[i].y);
                 if (dx >= ICELAND_TNOISE_JUMP_PX || dy >= ICELAND_TNOISE_JUMP_PX) {
-                    s->drops_jump++;
-                    return iceland_tnoise_drop_or_lift(s);
+                    jumped = true;
+                    break;
                 }
             }
         }
+        if (jumped) {
+            if (++s->jump_streak < ICELAND_TNOISE_JUMP_MAX) {
+                s->drops_jump++;
+                return ICELAND_TNOISE_DROP;
+            }
+            s->jump_streak = 0u;
+        } else {
+            s->jump_streak = 0u;
+        }
+    } else {
+        s->jump_streak = 0u;
     }
 
     // 4. Clean frame: update per-ID tracking state and pass through.

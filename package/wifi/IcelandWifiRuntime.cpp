@@ -565,7 +565,7 @@ void wifiWorker(void *arg, wait_result_t) {
                 IOSleep(1);
             }
             sliceStarted = pNowNs();
-        } else if (pNowNs() - sliceStarted >= 2000000ULL) {
+        } else if (pNowNs() - sliceStarted >= 4000000ULL) {
             thread_yield_to_preemption();
             sliceStarted = pNowNs();
         }
