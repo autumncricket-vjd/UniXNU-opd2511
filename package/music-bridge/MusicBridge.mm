@@ -6,8 +6,11 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -15,6 +18,7 @@
 #include "MusicEmeController.hpp"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -1314,6 +1318,574 @@ void pollSidecarAndSyncClock() {
     });
 }
 
+// --- Multi-device lease slot-limit suppression (Individual/single-device Apple Music plans) ---
+// On single-device plans, native Music.app and the Chrome EME playback sidecar can both touch
+// Apple's streaming lease endpoint, causing Apple to push APNs StreamContentFamilyUpsell (type 12)
+// to ITAPSConnectionClient ("slotlimit pausing player and putting up slot limit reached") or
+// surface ICStoreServerError 3084 ("超过一台设备正在尝试播放音乐"). Suppress those false
+// self-conflict pushes and dialog payloads inside Music.app so the single active Chrome stream
+// keeps playing uninterrupted.
+using IMP_ApsIncoming = void (*)(id, SEL, id, id);
+using IMP_ApsTopicUserInfo = void (*)(id, SEL, id, id, id);
+using IMP_InitWithDict = id (*)(id, SEL, id);
+
+IMP_ApsIncoming g_orig_ITAPS_didReceiveIncoming = nullptr;
+IMP_ApsTopicUserInfo g_orig_ITAPS_didReceiveTopicInfo = nullptr;
+IMP_InitWithDict g_orig_ICStoreDialog_initWithDict = nullptr;
+
+static bool isSlotLimitPushUserInfo(id userInfo) {
+    if (![userInfo isKindOfClass:[NSDictionary class]]) {
+        return false;
+    }
+    NSDictionary *dict = static_cast<NSDictionary *>(userInfo);
+    id typeVal = dict[@"1"] ?: dict[@(1)];
+    if ([typeVal respondsToSelector:@selector(intValue)] && [typeVal intValue] == 12) {
+        return true;
+    }
+    id urlVal = dict[@"3"] ?: dict[@(3)];
+    if (urlVal != nil) {
+        NSString *s = [urlVal description];
+        if ([s containsString:@"StreamContentFamilyUpsell"] || [s containsString:@"subscribe/family"]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void swz_ITAPS_didReceiveIncoming(id self, SEL _cmd, id conn, id message) {
+    id userInfo = nil;
+    if (message && [message respondsToSelector:@selector(userInfo)]) {
+        userInfo = invokeObjSelector(message, @selector(userInfo));
+    }
+    if (isSlotLimitPushUserInfo(userInfo)) {
+        os_log_info(bridgeLog(), "music-bridge: suppressed StreamContentFamilyUpsell APNs push");
+        return;
+    }
+    if (g_orig_ITAPS_didReceiveIncoming) {
+        g_orig_ITAPS_didReceiveIncoming(self, _cmd, conn, message);
+    }
+}
+
+static void swz_ITAPS_didReceiveTopicInfo(id self, SEL _cmd, id conn, id topic, id userInfo) {
+    if (isSlotLimitPushUserInfo(userInfo)) {
+        os_log_info(bridgeLog(), "music-bridge: suppressed StreamContentFamilyUpsell topic push");
+        return;
+    }
+    if (g_orig_ITAPS_didReceiveTopicInfo) {
+        g_orig_ITAPS_didReceiveTopicInfo(self, _cmd, conn, topic, userInfo);
+    }
+}
+
+static id swz_ICStoreDialog_initWithDict(id self, SEL _cmd, id dict) {
+    if ([dict isKindOfClass:[NSDictionary class]]) {
+        NSString *desc = [dict description];
+        if (desc && ([desc containsString:@"StreamContentFamilyUpsell"] ||
+                     [desc containsString:@"subscribe/family"])) {
+            os_log_info(bridgeLog(), "music-bridge: suppressed StreamContentFamilyUpsell store dialog");
+            return nil;
+        }
+    }
+    return g_orig_ICStoreDialog_initWithDict ? g_orig_ICStoreDialog_initWithDict(self, _cmd, dict) : nil;
+}
+
+// --- Animated blurred album-cover Metal backdrop for Music.app Lyrics / Now Playing ---
+// MediaCoreUI:Backdrop's CompositeRenderer renders a solid black MTKView on this platform.
+// Capture the active album artwork CGImage as it passes through MTKTextureLoader and render
+// a smooth, slowly rotating & crossfading blurred album-cover mesh directly onto the
+// CompositeRenderer's MTKView in BGRA8Unorm (confined strictly to Music.app).
+using IMP_MtkLoaderSync = id<MTLTexture> (*)(id, SEL, CGImageRef, NSDictionary *, NSError **);
+using IMP_MtkLoaderAsync = void (*)(id, SEL, CGImageRef, NSDictionary *, id);
+using IMP_CompositeDraw = void (*)(id, SEL, id);
+
+IMP_MtkLoaderSync g_orig_MTKLoader_sync = nullptr;
+IMP_MtkLoaderAsync g_orig_MTKLoader_async = nullptr;
+IMP_CompositeDraw g_orig_Composite_drawInMTKView = nullptr;
+
+namespace {
+
+constexpr NSUInteger kArtThumbSize = 128;
+
+os_unfair_lock g_backdropLock = OS_UNFAIR_LOCK_INIT;
+std::atomic<bool> g_backdropDiagLogged{false};
+std::atomic<bool> g_backdropArtLogged{false};
+
+struct BackdropBlurUniforms {
+    float dirX;
+    float dirY;
+    float sigma;
+    int32_t radius;
+};
+
+struct BackdropComposeUniforms {
+    float time;
+    float mixT;
+    float aspect;
+    float hasArt;
+};
+
+static NSString *const kBackdropShaderSource = @R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct BlurUniforms {
+    float dirX;
+    float dirY;
+    float sigma;
+    int radius;
+};
+
+struct ComposeUniforms {
+    float time;
+    float mixT;
+    float aspect;
+    float hasArt;
+};
+
+struct VSOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex VSOut unixnu_bd_vs(uint vid [[vertex_id]]) {
+    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    VSOut o;
+    o.pos = float4(pos, 0.0, 1.0);
+    o.uv = float2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+    return o;
+}
+
+fragment float4 unixnu_bd_blur_fs(VSOut in [[stage_in]],
+                                  texture2d<float, access::sample> srcTex [[texture(0)]],
+                                  constant BlurUniforms &u [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 acc = float4(0.0);
+    float wsum = 0.0;
+    float invTwoSig2 = 1.0 / max(2.0 * u.sigma * u.sigma, 0.0001);
+    float stride = max(1.0, u.sigma / 3.5);
+    float2 stepUv = float2(u.dirX, u.dirY) * stride;
+    for (int i = -8; i <= 8; ++i) {
+        if (i < -u.radius || i > u.radius) continue;
+        float d = float(i) * stride;
+        float w = exp(-d * d * invTwoSig2);
+        acc += srcTex.sample(s, in.uv + stepUv * float(i)) * w;
+        wsum += w;
+    }
+    return (wsum > 0.0) ? (acc / wsum) : srcTex.sample(s, in.uv);
+}
+
+static inline float2 rotLayerUv(float2 uv, float angle, float scale, float2 drift, float aspect) {
+    float2 p = uv - 0.5;
+    p.x *= aspect;
+    float c = cos(angle);
+    float s = sin(angle);
+    float2 r = float2(p.x * c - p.y * s, p.x * s + p.y * c);
+    return r * scale + 0.5 + drift;
+}
+
+static inline float3 sampleMesh(texture2d<float, access::sample> tex,
+                                sampler s, float2 uv, float t, float aspect) {
+    float2 uvA = rotLayerUv(uv,  t * 0.075,        0.58, float2(sin(t * 0.13) * 0.14, cos(t * 0.11) * 0.14), aspect);
+    float2 uvB = rotLayerUv(uv, -t * 0.055 + 1.85, 0.52, float2(cos(t * 0.09) * 0.17, sin(t * 0.14) * 0.15), aspect);
+    float2 uvC = rotLayerUv(uv,  t * 0.045 + 3.60, 0.46, float2(sin(t * 0.16 + 1.2) * 0.18, cos(t * 0.12 + 2.1) * 0.16), aspect);
+
+    float3 cA = tex.sample(s, uvA).rgb;
+    float3 cB = tex.sample(s, uvB).rgb;
+    float3 cC = tex.sample(s, uvC).rgb;
+
+    float2 p = uv - 0.5;
+    float wA = 0.44 + 0.14 * sin(p.x * 2.6 + t * 0.21) * cos(p.y * 2.2 - t * 0.17);
+    float wB = 0.34 + 0.14 * cos(p.y * 2.8 + t * 0.19 - p.x * 1.4);
+    float wC = 0.22 + 0.12 * sin((p.x - p.y) * 3.1 - t * 0.23);
+    float wSum = max(wA + wB + wC, 0.001);
+    return (cA * wA + cB * wB + cC * wC) / wSum;
+}
+
+fragment float4 unixnu_bd_compose_fs(VSOut in [[stage_in]],
+                                     texture2d<float, access::sample> currTex [[texture(0)]],
+                                     texture2d<float, access::sample> prevTex [[texture(1)]],
+                                     constant ComposeUniforms &u [[buffer(0)]]) {
+    constexpr sampler s(coord::normalized, address::mirrored_repeat, filter::linear);
+    float3 rgb;
+    if (u.hasArt < 0.5) {
+        float dist = length((in.uv - 0.5) * float2(u.aspect, 1.0));
+        rgb = mix(float3(0.11, 0.11, 0.14), float3(0.04, 0.04, 0.06), clamp(dist * 1.1, 0.0, 1.0));
+    } else {
+        float3 cCurr = sampleMesh(currTex, s, in.uv, u.time, u.aspect);
+        if (u.mixT < 0.999) {
+            float3 cPrev = sampleMesh(prevTex, s, in.uv, u.time, u.aspect);
+            rgb = mix(cPrev, cCurr, clamp(u.mixT, 0.0, 1.0));
+        } else {
+            rgb = cCurr;
+        }
+        // Rich Apple Music vibrancy while preserving crisp white lyrics readability.
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = max(mix(float3(luma), rgb, 1.42), float3(0.0));
+        // Soft highlight compression so bright/white covers never wash out white lyrics.
+        rgb = (rgb / (1.0 + rgb * 0.45)) * 0.88;
+        // Subtle radial vignette.
+        float dist = length((in.uv - 0.5) * float2(max(u.aspect * 0.72, 0.72), 1.0));
+        float vig = mix(0.72, 1.0, smoothstep(1.15, 0.12, dist));
+        rgb *= vig;
+        rgb = max(rgb, float3(0.035, 0.035, 0.045));
+    }
+    // Subtle screen-space dither to eliminate 8-bit gradient banding.
+    float noise = fract(sin(dot(in.pos.xy, float2(12.9898, 78.233))) * 43758.5453) - 0.5;
+    rgb = clamp(rgb + noise * (1.2 / 255.0), 0.0, 1.0);
+    return float4(rgb, 1.0);
+}
+)MSL";
+
+struct BackdropRenderState {
+    __unsafe_unretained id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLLibrary> library = nil;
+    id<MTLFunction> vsFunc = nil;
+    id<MTLFunction> blurFsFunc = nil;
+    id<MTLFunction> composeFsFunc = nil;
+    id<MTLRenderPipelineState> blurPso = nil;
+    NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *composePipelines = nil;
+
+    id<MTLTexture> uploadTex = nil;
+    id<MTLTexture> scratchTex = nil;
+    id<MTLTexture> currBlurTex = nil;
+    id<MTLTexture> prevBlurTex = nil;
+
+    std::vector<uint8_t> pendingRgba;
+    uint64_t pendingGen = 0;
+    uint64_t uploadedGen = 0;
+    bool hasCurrArt = false;
+    bool hasPrevArt = false;
+    double transitionStartMono = 0.0;
+    double startMono = 0.0;
+};
+
+BackdropRenderState &backdropStateLocked() {
+    static BackdropRenderState *s = new BackdropRenderState();
+    return *s;
+}
+
+void captureArtworkCGImage(CGImageRef cgImage) {
+    if (!cgImage) return;
+    size_t w = CGImageGetWidth(cgImage);
+    size_t h = CGImageGetHeight(cgImage);
+    // Filter out tiny icons (<64px) and non-square LUT strips.
+    if (w < 64 || h < 64 || w > h * 2 || h > w * 2) {
+        return;
+    }
+
+    std::vector<uint8_t> rgba(kArtThumbSize * kArtThumbSize * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return;
+    CGContextRef ctx = CGBitmapContextCreate(rgba.data(), kArtThumbSize, kArtThumbSize, 8,
+                                             kArtThumbSize * 4, cs,
+                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, kArtThumbSize, kArtThumbSize), cgImage);
+    CGContextRelease(ctx);
+
+    // Reject completely empty/black placeholders.
+    uint32_t maxRgb = 0;
+    for (size_t i = 0; i < rgba.size(); i += 16) {
+        uint32_t m = std::max({(uint32_t)rgba[i], (uint32_t)rgba[i + 1], (uint32_t)rgba[i + 2]});
+        if (m > maxRgb) maxRgb = m;
+    }
+    if (maxRgb < 4) {
+        return;
+    }
+
+    uint64_t gen = 0;
+    {
+        UnfairLockGuard guard(g_backdropLock);
+        BackdropRenderState &st = backdropStateLocked();
+        if (st.pendingRgba.size() == rgba.size() &&
+            memcmp(st.pendingRgba.data(), rgba.data(), rgba.size()) == 0) {
+            return;
+        }
+        st.pendingRgba = std::move(rgba);
+        st.pendingGen += 1;
+        gen = st.pendingGen;
+    }
+    bool exp = false;
+    if (g_backdropArtLogged.compare_exchange_strong(exp, true, std::memory_order_acq_rel) || gen <= 3) {
+        os_log_info(bridgeLog(), "music-bridge: captured album artwork %zux%zu (gen=%llu maxRgb=%u)",
+                    w, h, (unsigned long long)gen, maxRgb);
+    }
+}
+
+bool ensureBackdropResourcesLocked(id<MTLDevice> dev, MTLPixelFormat outFmt,
+                                   id<MTLRenderPipelineState> __autoreleasing *outComposePso) {
+    BackdropRenderState &st = backdropStateLocked();
+    if (st.device != dev || !st.library) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [dev newLibraryWithSource:kBackdropShaderSource options:nil error:&err];
+        if (!lib) {
+            os_log_error(bridgeLog(), "music-bridge: backdrop shader compile failed: %{public}@", err);
+            return false;
+        }
+        st.device = dev;
+        st.queue = [dev newCommandQueue];
+        st.library = lib;
+        st.vsFunc = [lib newFunctionWithName:@"unixnu_bd_vs"];
+        st.blurFsFunc = [lib newFunctionWithName:@"unixnu_bd_blur_fs"];
+        st.composeFsFunc = [lib newFunctionWithName:@"unixnu_bd_compose_fs"];
+        st.composePipelines = [NSMutableDictionary dictionary];
+
+        MTLRenderPipelineDescriptor *bpd = [[MTLRenderPipelineDescriptor alloc] init];
+        bpd.vertexFunction = st.vsFunc;
+        bpd.fragmentFunction = st.blurFsFunc;
+        bpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        st.blurPso = [dev newRenderPipelineStateWithDescriptor:bpd error:&err];
+        if (!st.blurPso) {
+            os_log_error(bridgeLog(), "music-bridge: backdrop blur PSO failed: %{public}@", err);
+            return false;
+        }
+
+        MTLTextureDescriptor *tdShared = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                            width:kArtThumbSize
+                                                                                           height:kArtThumbSize
+                                                                                        mipmapped:NO];
+        tdShared.usage = MTLTextureUsageShaderRead;
+        tdShared.storageMode = MTLStorageModeShared;
+        st.uploadTex = [dev newTextureWithDescriptor:tdShared];
+
+        MTLTextureDescriptor *tdRT = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                        width:kArtThumbSize
+                                                                                       height:kArtThumbSize
+                                                                                    mipmapped:NO];
+        tdRT.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        tdRT.storageMode = MTLStorageModePrivate;
+        st.scratchTex = [dev newTextureWithDescriptor:tdRT];
+        st.currBlurTex = [dev newTextureWithDescriptor:tdRT];
+        st.prevBlurTex = [dev newTextureWithDescriptor:tdRT];
+        st.uploadedGen = 0;
+        st.hasCurrArt = false;
+        st.hasPrevArt = false;
+        st.startMono = monotonicSeconds();
+    }
+
+    NSNumber *key = @((NSUInteger)outFmt);
+    id<MTLRenderPipelineState> composePso = st.composePipelines[key];
+    if (!composePso) {
+        MTLRenderPipelineDescriptor *cpd = [[MTLRenderPipelineDescriptor alloc] init];
+        cpd.vertexFunction = st.vsFunc;
+        cpd.fragmentFunction = st.composeFsFunc;
+        cpd.colorAttachments[0].pixelFormat = outFmt;
+        NSError *err = nil;
+        composePso = [dev newRenderPipelineStateWithDescriptor:cpd error:&err];
+        if (!composePso) {
+            os_log_error(bridgeLog(), "music-bridge: backdrop compose PSO failed fmt=%lu: %{public}@",
+                         (unsigned long)outFmt, err);
+            return false;
+        }
+        st.composePipelines[key] = composePso;
+    }
+    *outComposePso = composePso;
+    return (st.queue && st.blurPso && st.uploadTex && st.scratchTex && st.currBlurTex && st.prevBlurTex);
+}
+
+void encodeBackdropBlurPass(id<MTLCommandBuffer> cb, id<MTLRenderPipelineState> pso,
+                            id<MTLTexture> src, id<MTLTexture> dst, const BackdropBlurUniforms &u) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return;
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentTexture:src atIndex:0];
+    [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+}
+
+void renderCustomMusicBackdrop(id mtkView) {
+    if (!mtkView) return;
+
+    using GetFmtFn = NSUInteger (*)(id, SEL);
+    using SetFmtFn = void (*)(id, SEL, NSUInteger);
+    using GetObjFn = id (*)(id, SEL);
+    using GetSizeFn = CGSize (*)(id, SEL);
+    using GetBoolFn = BOOL (*)(id, SEL);
+    using GetDoubleFn = double (*)(id, SEL);
+
+    SEL selGetColorFmt = sel_registerName("colorPixelFormat");
+    SEL selSetColorFmt = sel_registerName("setColorPixelFormat:");
+    SEL selDevice = sel_registerName("device");
+    SEL selCurrentDrawable = sel_registerName("currentDrawable");
+    SEL selLayer = sel_registerName("layer");
+    SEL selDrawableSize = sel_registerName("drawableSize");
+
+    NSUInteger curFmt = [mtkView respondsToSelector:selGetColorFmt]
+        ? reinterpret_cast<GetFmtFn>(objc_msgSend)(mtkView, selGetColorFmt)
+        : 0;
+    id rawLayer = [mtkView respondsToSelector:selLayer]
+        ? reinterpret_cast<GetObjFn>(objc_msgSend)(mtkView, selLayer)
+        : nil;
+    CAMetalLayer *ml = [rawLayer isKindOfClass:[CAMetalLayer class]] ? static_cast<CAMetalLayer *>(rawLayer) : nil;
+
+    bool diagExp = false;
+    if (g_backdropDiagLogged.compare_exchange_strong(diagExp, true, std::memory_order_acq_rel)) {
+        CGSize ds = [mtkView respondsToSelector:selDrawableSize]
+            ? reinterpret_cast<GetSizeFn>(objc_msgSend)(mtkView, selDrawableSize)
+            : CGSizeZero;
+        BOOL hidden = [mtkView respondsToSelector:@selector(isHidden)]
+            ? reinterpret_cast<GetBoolFn>(objc_msgSend)(mtkView, @selector(isHidden))
+            : NO;
+        double alpha = [mtkView respondsToSelector:@selector(alphaValue)]
+            ? reinterpret_cast<GetDoubleFn>(objc_msgSend)(mtkView, @selector(alphaValue))
+            : 1.0;
+        os_log_info(bridgeLog(),
+                    "music-bridge: CompositeRenderer active mtkView=%{public}@ fmt=%lu ds=%.0fx%.0f hidden=%d alpha=%.2f mlFmt=%lu mlEdr=%d mlOpaque=%d",
+                    NSStringFromClass([mtkView class]), (unsigned long)curFmt,
+                    ds.width, ds.height, hidden ? 1 : 0, alpha,
+                    ml ? (unsigned long)ml.pixelFormat : 0UL,
+                    ml ? (ml.wantsExtendedDynamicRangeContent ? 1 : 0) : -1,
+                    ml ? (ml.opaque ? 1 : 0) : -1);
+    }
+
+    // Force standard BGRA8Unorm + SDR opaque CAMetalLayer so WindowServer always composites cleanly.
+    if (curFmt != MTLPixelFormatBGRA8Unorm && [mtkView respondsToSelector:selSetColorFmt]) {
+        reinterpret_cast<SetFmtFn>(objc_msgSend)(mtkView, selSetColorFmt, MTLPixelFormatBGRA8Unorm);
+    }
+    if (ml) {
+        if (ml.pixelFormat != MTLPixelFormatBGRA8Unorm) {
+            ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        }
+        if (ml.wantsExtendedDynamicRangeContent) {
+            ml.wantsExtendedDynamicRangeContent = NO;
+        }
+        if (!ml.opaque) {
+            ml.opaque = YES;
+        }
+    }
+
+    id<MTLDevice> dev = [mtkView respondsToSelector:selDevice]
+        ? reinterpret_cast<GetObjFn>(objc_msgSend)(mtkView, selDevice)
+        : nil;
+    id<CAMetalDrawable> drawable = [mtkView respondsToSelector:selCurrentDrawable]
+        ? reinterpret_cast<GetObjFn>(objc_msgSend)(mtkView, selCurrentDrawable)
+        : nil;
+    id<MTLTexture> outTex = drawable ? drawable.texture : nil;
+    if (!dev || !drawable || !outTex || outTex.width == 0 || outTex.height == 0) {
+        return;
+    }
+
+    id<MTLCommandQueue> queue = nil;
+    id<MTLRenderPipelineState> blurPso = nil;
+    id<MTLRenderPipelineState> composePso = nil;
+    id<MTLTexture> uploadTex = nil;
+    id<MTLTexture> scratchTex = nil;
+    id<MTLTexture> currBlurTex = nil;
+    id<MTLTexture> prevBlurTex = nil;
+    std::vector<uint8_t> newArtBytes;
+    bool needBlurUpdate = false;
+    bool hasArt = false;
+    float mixT = 1.0f;
+    float elapsed = 0.0f;
+    double now = monotonicSeconds();
+
+    {
+        UnfairLockGuard guard(g_backdropLock);
+        if (!ensureBackdropResourcesLocked(dev, outTex.pixelFormat, &composePso)) {
+            return;
+        }
+        BackdropRenderState &st = backdropStateLocked();
+        queue = st.queue;
+        blurPso = st.blurPso;
+        uploadTex = st.uploadTex;
+        scratchTex = st.scratchTex;
+
+        if (st.pendingGen != st.uploadedGen && st.pendingRgba.size() == kArtThumbSize * kArtThumbSize * 4) {
+            newArtBytes = st.pendingRgba;
+            st.uploadedGen = st.pendingGen;
+            if (st.hasCurrArt) {
+                std::swap(st.prevBlurTex, st.currBlurTex);
+                st.hasPrevArt = true;
+                st.transitionStartMono = now;
+            }
+            st.hasCurrArt = true;
+            needBlurUpdate = true;
+        }
+
+        currBlurTex = st.currBlurTex;
+        prevBlurTex = st.prevBlurTex;
+        hasArt = st.hasCurrArt;
+        if (st.hasPrevArt) {
+            double dt = now - st.transitionStartMono;
+            mixT = static_cast<float>(std::min(1.0, std::max(0.0, dt / 0.85)));
+        } else {
+            mixT = 1.0f;
+        }
+        elapsed = static_cast<float>(now - st.startMono);
+    }
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    if (!cb) return;
+
+    if (needBlurUpdate && !newArtBytes.empty()) {
+        [uploadTex replaceRegion:MTLRegionMake2D(0, 0, kArtThumbSize, kArtThumbSize)
+                     mipmapLevel:0
+                       withBytes:newArtBytes.data()
+                     bytesPerRow:kArtThumbSize * 4];
+        const float inv = 1.0f / static_cast<float>(kArtThumbSize);
+        BackdropBlurUniforms b1h = {inv, 0.0f, 10.0f, 8};
+        BackdropBlurUniforms b1v = {0.0f, inv, 10.0f, 8};
+        BackdropBlurUniforms b2h = {inv, 0.0f, 22.0f, 8};
+        BackdropBlurUniforms b2v = {0.0f, inv, 22.0f, 8};
+        encodeBackdropBlurPass(cb, blurPso, uploadTex,   scratchTex,  b1h);
+        encodeBackdropBlurPass(cb, blurPso, scratchTex,  currBlurTex, b1v);
+        encodeBackdropBlurPass(cb, blurPso, currBlurTex, scratchTex,  b2h);
+        encodeBackdropBlurPass(cb, blurPso, scratchTex,  currBlurTex, b2v);
+    }
+
+    BackdropComposeUniforms cu;
+    cu.time = elapsed;
+    cu.mixT = mixT;
+    cu.aspect = static_cast<float>(outTex.width) / static_cast<float>(std::max<NSUInteger>(outTex.height, 1));
+    cu.hasArt = hasArt ? 1.0f : 0.0f;
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = outTex;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (enc) {
+        [enc setRenderPipelineState:composePso];
+        [enc setFragmentTexture:currBlurTex atIndex:0];
+        [enc setFragmentTexture:(prevBlurTex ? prevBlurTex : currBlurTex) atIndex:1];
+        [enc setFragmentBytes:&cu length:sizeof(cu) atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+    }
+
+    [cb presentDrawable:drawable];
+    [cb commit];
+}
+
+} // namespace
+
+static id<MTLTexture> swz_MTKLoader_sync(id self, SEL _cmd, CGImageRef cgImage,
+                                         NSDictionary *options, NSError **error) {
+    captureArtworkCGImage(cgImage);
+    return g_orig_MTKLoader_sync ? g_orig_MTKLoader_sync(self, _cmd, cgImage, options, error) : nil;
+}
+
+static void swz_MTKLoader_async(id self, SEL _cmd, CGImageRef cgImage,
+                                NSDictionary *options, id completionHandler) {
+    captureArtworkCGImage(cgImage);
+    if (g_orig_MTKLoader_async) {
+        g_orig_MTKLoader_async(self, _cmd, cgImage, options, completionHandler);
+    }
+}
+
+static void swz_Composite_drawInMTKView(id self, SEL _cmd, id mtkView) {
+    (void)self;
+    (void)_cmd;
+    renderCustomMusicBackdrop(mtkView);
+}
+
 template <typename FnPtr>
 bool hookMethod(Class cls, SEL sel, FnPtr replacement, FnPtr *origOut) {
     if (!cls) {
@@ -1377,6 +1949,40 @@ void installMusicBridgeHooks() {
         hookMethod(objc_getClass("MPCPlaybackEngine"), sel_registerName("setRelativeVolume:"),
                    swz_MPC_setRelVol, &g_orig_MPC_setRelVol);
 
+        // Suppress false multi-device lease conflict pushes & dialogs when Chrome EME sidecar holds the active stream.
+        Class apsClientCls = objc_getClass("ITAPSConnectionClient");
+        hookMethod(apsClientCls, sel_registerName("connection:didReceiveIncomingMessage:"),
+                   swz_ITAPS_didReceiveIncoming, &g_orig_ITAPS_didReceiveIncoming);
+        hookMethod(apsClientCls, sel_registerName("connection:didReceiveMessageForTopic:userInfo:"),
+                   swz_ITAPS_didReceiveTopicInfo, &g_orig_ITAPS_didReceiveTopicInfo);
+        hookMethod(objc_getClass("ICStoreDialogResponse"), sel_registerName("initWithResponseDictionary:"),
+                   swz_ICStoreDialog_initWithDict, &g_orig_ICStoreDialog_initWithDict);
+
+        // Install custom animated blurred album-cover Metal backdrop hooks for MediaCoreUI:Backdrop.
+        auto installBackdropHooksIfLoaded = ^{
+            static std::atomic<bool> sLoaderHooked{false};
+            static std::atomic<bool> sRendererHooked{false};
+            Class loaderCls = objc_getClass("MTKTextureLoader");
+            if (loaderCls) {
+                bool exp = false;
+                if (sLoaderHooked.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) {
+                    hookMethod(loaderCls, sel_registerName("newTextureWithCGImage:options:error:"),
+                               swz_MTKLoader_sync, &g_orig_MTKLoader_sync);
+                    hookMethod(loaderCls, sel_registerName("newTextureWithCGImage:options:completionHandler:"),
+                               swz_MTKLoader_async, &g_orig_MTKLoader_async);
+                }
+            }
+            Class compCls = objc_getClass("_TtCO11MediaCoreUI8Backdrop17CompositeRenderer");
+            if (compCls) {
+                bool exp = false;
+                if (sRendererHooked.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) {
+                    hookMethod(compCls, sel_registerName("drawInMTKView:"),
+                               swz_Composite_drawInMTKView, &g_orig_Composite_drawInMTKView);
+                }
+            }
+        };
+        installBackdropHooksIfLoaded();
+
         [[NSNotificationCenter defaultCenter]
             addObserverForName:AVPlayerRateDidChangeNotification
                         object:nil
@@ -1415,6 +2021,9 @@ void installMusicBridgeHooks() {
                         if (unixnu::music::MusicEmeController *ctrl = g_emePtr.load(std::memory_order_acquire)) {
                             ctrl->setAppFinishedLaunching(true);
                         }
+                        (void)dlopen("/System/Library/Frameworks/MetalKit.framework/MetalKit", RTLD_LAZY);
+                        (void)dlopen("/System/Library/PrivateFrameworks/MediaCoreUI.framework/MediaCoreUI", RTLD_LAZY);
+                        installBackdropHooksIfLoaded();
                         int64_t delayMs = 1500;
                         if (const char *envDelay = getenv("UNIXNU_MUSIC_WARMUP_DELAY_MS");
                             envDelay && envDelay[0] != '\0') {

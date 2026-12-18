@@ -163,8 +163,9 @@ static int tfaInitOne(const IcelandTfaIo *io, unsigned idx) {
     (void)io->reg_write16(io->ctx, d->bus, d->addr, TFA_REG_TDM_CONFIG1, kAmpCfg[idx].r21);
     (void)io->reg_write16(io->ctx, d->bus, d->addr, TFA_REG_TDM_CONFIG2, kAmpCfg[idx].r22);
 
-    /* Per-driver attenuation (0.5 dB/step): 4 woofers (0x34/0x36) at atten=4 (-2.0 dB), 2 tweeters (0x37) at atten=7 (-3.5 dB) */
-    const uint16_t atten = (d->addr == 0x37u) ? 7u : 4u;
+    /* Per-driver attenuation (0.5 dB/step): 4 woofers (0x34/0x36) at atten=0 (0.0 dB full drive),
+     * 2 tweeters (0x37) at atten=14 (-7.0 dB) for a bold +7.0 dB hardware woofer-to-tweeter bass bias. */
+    const uint16_t atten = (d->addr == 0x37u) ? 14u : 0u;
     (void)tfaUpdate(io, d, 0x5fu, 0x03e0u, (uint16_t)(atten << 5));
     (void)tfaUpdate(io, d, 0x76u, 0xff00u, 0xf000u);
     (void)tfaUpdate(io, d, 0x58u, 0x0002u, 0x0002u); /* H_MUTE=1 while powered down */

@@ -591,20 +591,23 @@ void syncPlayback(AudioCtx *a) {
     }
 }
 
-// Audiophile 4-stage 6-speaker DSP chain (48 kHz, pure fixed-point, harmonized with ShengAudio.driver):
+// Audiophile 5-stage 6-speaker bass-forward DSP chain (48 kHz, pure fixed-point):
 //   1. 4th-order Butterworth HPF (2 cascaded biquads, Q30 coeffs / Q12 state):
-//      - Default 70 Hz (-18 dB @ 40 Hz, -29 dB @ 30 Hz: protects micro-speaker excursion while unlocking full 70-130 Hz bass)
+//      - Default 60 Hz (-16.6 dB @ 30 Hz: protects micro-woofer excursion while unlocking deep 60-120 Hz bass)
 //      - Boot-arg audio-hp=130 or audio-hp=150 selects stricter HPF; audio-hp=0 bypasses DSP chain.
-//   2. 4-band tablet speaker EQ (4 cascaded biquads, -2.5 dB headroom guard before EQ, runs BEFORE compressor):
-//      - 100 Hz +4.5 dB bell (Q=0.90): deep, tight tablet woofer bass foundation
-//      - 210 Hz +1.5 dB bell (Q=0.90): warm body & chest weight for drums/vocals/SFX
-//      - 2.6 kHz -2.0 dB bell (Q=1.20): gently tames chassis upper-mid glare without hollowing voices
-//      - 8.0 kHz +1.5 dB high shelf (S=0.707): restores crisp treble air & clarity
-//   3. Stereo-linked 2.5:1 compressor over -24 dBFS (2068/32768) with +6.5 dB makeup (smoothly controls bass peaks).
-//   4. Smooth peak soft-limiter (knee -3.1 dBFS = 23000, asymptotic ceiling -1.0 dBFS = 29204, zero TFA9866 clipping).
-static const int64_t kHp70Q30[2][5] = {
-    { 1064706155LL, -2129412310LL, 1064706155LL, -2129367613LL, 1055715183LL },
-    { 1069967476LL, -2139934953LL, 1069967476LL, -2139890035LL, 1066238047LL },
+//   2. Stereo-linked 2.5:1 compressor over -24 dBFS (2068/32768) with +6.5 dB makeup (runs BEFORE EQ & exciter).
+//   3. Psychoacoustic sub-bass harmonic exciter (MaxxBass-style, 45-115 Hz LPF -> soft full-wave harmonic
+//      generator -> 195 Hz BPF Q=0.90) synthesizing audible 120-260 Hz 2nd/3rd bass harmonics for micro-woofers
+//      with zero vocal distortion and zero DC offset.
+//   4. 4-band bold bass-forward tablet speaker EQ (-1.5 dB headroom trim, ~+12 dB net bass-to-mid contrast):
+//      - 115 Hz +9.0 dB low shelf (S=0.78): massive deep low-end foundation
+//      - 175 Hz +5.5 dB bell (Q=0.80): tactile 4-woofer chest punch
+//      - 1.8 kHz -4.0 dB bell (Q=0.65): wide chassis midrange dip so bass truly stands out
+//      - 10.5 kHz +1.5 dB high shelf (S=0.707): crisp vocal & cymbal air
+//   5. Smooth peak soft-limiter (knee -3.1 dBFS = 23000, asymptotic ceiling -1.0 dBFS = 29204, zero TFA9866 clipping).
+static const int64_t kHp60Q30[2][5] = {
+    { 1065990377LL, -2131980755LL, 1065990377LL, -2131947876LL, 1058271809LL },
+    { 1070507793LL, -2141015585LL, 1070507793LL, -2140982568LL, 1067306779LL },
 };
 static const int64_t kHp130Q30[2][5] = {
     { 1057046412LL, -2114092824LL, 1057046412LL, -2113939768LL, 1040504055LL },
@@ -615,10 +618,16 @@ static const int64_t kHp150Q30[2][5] = {
     { 1065634382LL, -2131268765LL, 1065634382LL, -2131063334LL, 1057732371LL },
 };
 static const int64_t kToneEqQ30[4][5] = {
-    { 1077809697LL, -2135315283LL, 1057688540LL, -2135315283LL, 1061756413LL }, // 100 Hz +4.5 dB Q=0.90
-    { 1076537625LL, -2117020216LL, 1041282697LL, -2117020216LL, 1044078499LL }, // 210 Hz +1.5 dB Q=0.90
-    { 1043930641LL, -1751044031LL,  813662142LL, -1751044031LL,  783850959LL }, // 2.6 kHz -2.0 dB Q=1.20
-    { 1200175177LL,  -745194175LL,  201417698LL,  -574948747LL,  157605623LL }, // 8.0 kHz +1.5 dB shelf
+    { 1080624042LL, -2127124357LL, 1046904979LL, -2127254899LL, 1053656655LL }, // 115 Hz +9.0 dB low shelf S=0.78
+    { 1083536540LL, -2124757252LL, 1041778318LL, -2124757252LL, 1051573034LL }, // 175 Hz +5.5 dB Q=0.80
+    { 1000677855LL, -1703124145LL,  750840892LL, -1703124145LL,  677776923LL }, // 1.8 kHz -4.0 dB Q=0.65
+    { 1181428322LL,  -307129461LL,  118599541LL,  -179677981LL,   98834559LL }, // 10.5 kHz +1.5 dB high shelf
+};
+static const int64_t kSubLp115Q30[1][5] = {
+    {      60188LL,      120375LL,      60188LL, -2124625593LL, 1051124519LL }, // 115 Hz 2nd-order LPF
+};
+static const int64_t kSubBp195Q30[1][5] = {
+    {   15012006LL,           0LL,  -15012006LL, -2116769861LL, 1043717813LL }, // 195 Hz Q=0.90 BPF
 };
 static const uint16_t kCompGainQ14[33] = {
     34627u, 34627u, 34627u, 27308u, 22979u, 20100u, 18017u, 16425u,
@@ -629,14 +638,18 @@ static const uint16_t kCompGainQ14[33] = {
 };
 static int64_t  gHpState[2][2][4];
 static int64_t  gEqState[2][4][4];
+static int64_t  gSubLpState[1][4];
+static int64_t  gSubBpState[1][4];
 static uint32_t gCompEnvQ16 = 0;
 static uint32_t gQuietCount = 0;
 static uint32_t gGateQ12 = 4096u;
-static uint32_t gSpeakerHpHz = 70u;
+static uint32_t gSpeakerHpHz = 60u;
 
 static void resetSpeakerDsp() {
     memset(gHpState, 0, sizeof(gHpState));
     memset(gEqState, 0, sizeof(gEqState));
+    memset(gSubLpState, 0, sizeof(gSubLpState));
+    memset(gSubBpState, 0, sizeof(gSubBpState));
     gCompEnvQ16 = 0u;
     gQuietCount = 0u;
     gGateQ12 = 4096u;
@@ -684,6 +697,8 @@ static inline void processSpeakerPair(int16_t &lSample, int16_t &rSample) {
                 gGateQ12 = 0u;
                 memset(gHpState, 0, sizeof(gHpState));
                 memset(gEqState, 0, sizeof(gEqState));
+                memset(gSubLpState, 0, sizeof(gSubLpState));
+                memset(gSubBpState, 0, sizeof(gSubBpState));
                 gCompEnvQ16 = 0u;
                 lSample = 0;
                 rSample = 0;
@@ -697,19 +712,13 @@ static inline void processSpeakerPair(int16_t &lSample, int16_t &rSample) {
         }
     }
 
-    const int64_t (*hpK)[5] = (gSpeakerHpHz >= 145u) ? kHp150Q30 : (gSpeakerHpHz >= 110u) ? kHp130Q30 : kHp70Q30;
+    const int64_t (*hpK)[5] = (gSpeakerHpHz >= 145u) ? kHp150Q30 : (gSpeakerHpHz >= 110u) ? kHp130Q30 : kHp60Q30;
 
     // 1. 4th-order Butterworth HPF on both channels (Q12)
     int64_t lx = runBiquads((int64_t)lSample << 12, gHpState[0], hpK, 2u);
     int64_t rx = runBiquads((int64_t)rSample << 12, gHpState[1], hpK, 2u);
 
-    // 2. -2.5 dB headroom trim + 4-band tablet speaker bass/clarity EQ (before compressor so bass peaks compress cleanly)
-    lx = (lx * 3LL) >> 2;
-    rx = (rx * 3LL) >> 2;
-    lx = runBiquads(lx, gEqState[0], kToneEqQ30, 4u);
-    rx = runBiquads(rx, gEqState[1], kToneEqQ30, 4u);
-
-    // 3. Stereo-linked 2.5:1 compressor (-24 dBFS threshold, +6.5 dB makeup, ~2.7 ms attack / ~170 ms release)
+    // 2. Stereo-linked 2.5:1 compressor BEFORE bass EQ & exciter so bass kicks keep full dynamic punch
     int32_t lAbs = (int32_t)((lx >= 0 ? lx : -lx) >> 12);
     int32_t rAbs = (int32_t)((rx >= 0 ? rx : -rx) >> 12);
     int32_t mag = (lAbs > rAbs) ? lAbs : rAbs;
@@ -732,6 +741,24 @@ static inline void processSpeakerPair(int16_t &lSample, int16_t &rSample) {
     }
     lx = (lx * (int64_t)gQ14 + (lx >= 0 ? 8192LL : -8192LL)) >> 14;
     rx = (rx * (int64_t)gQ14 + (rx >= 0 ? 8192LL : -8192LL)) >> 14;
+
+    // 3. Psychoacoustic sub-bass harmonic exciter (MaxxBass-style):
+    //    Isolate 45-115 Hz sub-bass, softly rectify to synthesize warm 2nd/3rd harmonics (120-260 Hz),
+    //    bandpass at 195 Hz (strips DC + keeps vocals untouched), and blend into both channels.
+    const int64_t mono = (lx + rx) >> 1;
+    const int64_t sub = runBiquads(mono, gSubLpState, kSubLp115Q30, 1u);
+    const int64_t subAbs = (sub >= 0) ? sub : -sub;
+    const int64_t shaped = (subAbs * 67108864LL) / (subAbs + 67108864LL);
+    const int64_t harm = runBiquads(shaped, gSubBpState, kSubBp195Q30, 1u);
+    const int64_t harmMix = (harm * 9LL) >> 3;
+    lx += harmMix;
+    rx += harmMix;
+
+    // 4. -1.5 dB headroom trim + 4-band bold bass-forward tablet speaker EQ (before soft-limiter)
+    lx = (lx * 27LL) >> 5;
+    rx = (rx * 27LL) >> 5;
+    lx = runBiquads(lx, gEqState[0], kToneEqQ30, 4u);
+    rx = runBiquads(rx, gEqState[1], kToneEqQ30, 4u);
 
     if (gGateQ12 < 4096u) {
         lx = (lx * (int64_t)gGateQ12) >> 12;
