@@ -901,14 +901,20 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
     }
     double curSec = CMTimeGetSeconds(cur.currentTime);
     bool needLoad = false;
+    bool needResendLoad = false;
     bool needToggle = false;
+    bool sidecarReady = playing ? emeController().getState().chromeReady : true;
     {
         UnfairLockGuard guard(g_lock);
         weakStateLocked().observedPlayer = player;
+        double now = monotonicSeconds();
         if (g_activeAdamID != adamID || weakStateLocked().activePlayerItem != cur) {
             needLoad = true;
+        } else if (playing && (!sidecarReady || g_lastLoadSentMono <= 0.0 || (now - g_lastLoadSentMono) >= 900.0)) {
+            // Sidecar was reaped after idle/sleep or signed HLS session is >15 min old: reload fresh at cur.currentTime.
+            needLoad = true;
+            needResendLoad = true;
         } else if (!g_hasSentPlayState || g_lastSentPlaying != playing) {
-            double now = monotonicSeconds();
             g_hasSentPlayState = true;
             g_lastSentPlaying = playing;
             g_seekGraceUntilMono = now + 0.5;
@@ -921,7 +927,7 @@ void notifyPlayerRate(AVPlayer *player, float newRate) {
         }
     }
     if (needLoad) {
-        activateBridgedPlayerItem(cur, adamID, playing);
+        activateBridgedPlayerItem(cur, adamID, playing, needResendLoad);
     } else if (needToggle && !g_terminating.load(std::memory_order_acquire)) {
         if (playing) {
             emeController().play();
@@ -1117,7 +1123,7 @@ void pollSidecarAndSyncClock() {
     bool chromePlaying = stateOk && (playStateStd == "playing");
     bool trackEnded = idMatch && (playStateStd == "ended" || playStateStd == "completed");
 
-    // The EME page lost the track (Chrome relaunched or load failed) while Music is playing it:
+    // The EME page lost the track (Chrome reaped/slept, relaunched, or load failed) while Music is playing it:
     // ask again from the current local position.
     if (stateOk) {
         bool wantPlaying = false;
@@ -1127,7 +1133,8 @@ void pollSidecarAndSyncClock() {
             wantPlaying = g_lastSentPlaying;
             sinceLoad = monotonicSeconds() - g_lastLoadSentMono;
         }
-        if (shouldResendLoad(authorized, idMatch, sidecarLoading, wantPlaying, sinceLoad)) {
+        bool needWakeReload = wantPlaying && !chromeReady && !sidecarLoading && (sinceLoad >= kLoadResendInterval);
+        if (needWakeReload || shouldResendLoad(authorized, idMatch, sidecarLoading, wantPlaying, sinceLoad)) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (g_terminating.load(std::memory_order_acquire)) {
                     return;
@@ -1142,7 +1149,8 @@ void pollSidecarAndSyncClock() {
                     pi = weakStateLocked().activePlayerItem;
                 }
                 if (pi) {
-                    os_log(bridgeLog(), "resend load_play for %lld: EME engine reports another track", (long long)activeAdam);
+                    os_log(bridgeLog(), "resend load_play for %lld: EME sidecar %s",
+                           (long long)activeAdam, chromeReady ? "reports another track" : "reaped/restarting");
                     activateBridgedPlayerItem(pi, activeAdam, true, /*isResend=*/true);
                 }
             });
@@ -2044,6 +2052,30 @@ void installMusicBridgeHooks() {
                         (void)note;
                         sendTerminationStopOnce();
                     }];
+        // Tear down headless Chrome cleanly on system sleep so neither expired HLS CDN URLs
+        // nor wedged CoreAudio output handles survive across multi-hour standby.
+        if (Class wsCls = objc_getClass("NSWorkspace")) {
+            using SharedWsFn = id (*)(Class, SEL);
+            using WsNcFn = NSNotificationCenter *(*)(id, SEL);
+            id ws = reinterpret_cast<SharedWsFn>(objc_msgSend)(wsCls, sel_registerName("sharedWorkspace"));
+            NSNotificationCenter *wsNc = ws ? reinterpret_cast<WsNcFn>(objc_msgSend)(ws, sel_registerName("notificationCenter")) : nil;
+            if (wsNc) {
+                [wsNc addObserverForName:@"NSWorkspaceWillSleepNotification"
+                                  object:nil
+                                   queue:nil
+                              usingBlock:^(NSNotification *note) {
+                                  (void)note;
+                                  {
+                                      UnfairLockGuard guard(g_lock);
+                                      g_lastLoadSentMono = 0.0;
+                                  }
+                                  if (!g_terminating.load(std::memory_order_acquire)) {
+                                      os_log_info(bridgeLog(), "music-bridge: system sleep -> recycling EME sidecar");
+                                      emeController().onSystemSleep("NSWorkspaceWillSleepNotification");
+                                  }
+                              }];
+            }
+        }
         atexit(sendTerminationStopOnce);
     });
 }

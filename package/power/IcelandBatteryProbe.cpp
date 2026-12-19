@@ -56,6 +56,7 @@ int iceland_battmgr_get_live_state(int *out_soc, int *out_vbat_mv, int *out_ibat
                                    int *out_temp_c, int *out_usb_type, int *out_vbus_mv);
 int iceland_battmgr_is_pd_svooc(void);
 int32_t iceland_battery_temp_deci(void);
+void iceland_battmgr_prepare_sleep_fastcharge(void);
 void iceland_cpu_telemetry(uint32_t out[8]) __attribute__((weak_import));
 void iceland_gpu_telemetry(uint32_t out[6]) __attribute__((weak_import));
 void iceland_video_telemetry(uint32_t out[8]) __attribute__((weak_import));
@@ -1749,6 +1750,28 @@ extern "C" int iceland_battmgr_is_pd_svooc(void) {
 
 extern "C" int32_t iceland_battery_temp_deci(void) {
     return __atomic_load_n(&gLiveTempDeciC, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void iceland_battmgr_prepare_sleep_fastcharge(void) {
+    const int32_t vbusMv  = __atomic_load_n(&gLiveVbusMv, __ATOMIC_ACQUIRE);
+    const int32_t vbatMv  = __atomic_load_n(&gLiveVbatMv, __ATOMIC_ACQUIRE);
+    const int32_t tempC   = __atomic_load_n(&gLiveTempC, __ATOMIC_ACQUIRE);
+    const int32_t usbType = __atomic_load_n(&gLiveUsbType, __ATOMIC_ACQUIRE);
+    const int32_t pdSvooc = __atomic_load_n(&gLivePdSvooc, __ATOMIC_ACQUIRE);
+    const int32_t otg     = __atomic_load_n(&gOtgState, __ATOMIC_ACQUIRE);
+    const int32_t soc     = __atomic_load_n(&gLiveSoc, __ATOMIC_ACQUIRE);
+    if (vbusMv <= 4200 || otg != 0 || tempC < 10 || tempC > 45 || vbatMv >= 4520) {
+        return;
+    }
+    int32_t rcEn = -99, rcFcc = -99, rcPd = -99;
+    (void)iceland_battmgr_oem_set_sync(kOemPropChgEn, 1u, &rcEn);
+    const bool isPdCapable = (usbType >= 6 || pdSvooc > 0);
+    (void)iceland_battmgr_oem_set_sync(kOemPropFccUa, isPdCapable ? 5000000u : 3000000u, &rcFcc);
+    if (isPdCapable && vbusMv < 7500) {
+        (void)iceland_battmgr_oem_set_sync(kOemPropPdVolt, 9000u, &rcPd);
+    }
+    iceland_power_log("[battery] sleep fast-charge handoff (usb=%d pdSvooc=%d vbus=%dmV vbat=%dmV soc=%d%% rc=%d/%d/%d)\n",
+                      usbType, pdSvooc, vbusMv, vbatMv, soc, rcEn, rcFcc, rcPd);
 }
 
 extern "C" void iceland_battery_probe(void) {

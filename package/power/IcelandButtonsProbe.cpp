@@ -32,6 +32,9 @@ void iceland_buttons_probe(void);
 int iceland_buttons_sleep_check(void);
 bool iceland_buttons_irq_ready(void);
 void iceland_buttons_get_stats(uint32_t *irqs, uint32_t *foreign, uint32_t *spurious);
+bool iceland_sleep_is_dark_charge(void) __attribute__((weak_import));
+bool iceland_sleep_try_enter_dark_charge(void) __attribute__((weak_import));
+void iceland_sleep_exit_dark_charge(const char *reason) __attribute__((weak_import));
 }
 
 namespace {
@@ -392,6 +395,7 @@ void buttonsWorker(void *, wait_result_t) {
         bool rawPower = false;
         uint32_t mask = sampleButtons(allowSleep, rawPower);
 
+        const bool freshPowerPress = rawPower && !lastRawPower;
         if (rawPower != lastRawPower) {
             lastRawPower = rawPower;
             if (rawPower && !allowSleep) {
@@ -400,6 +404,16 @@ void buttonsWorker(void *, wait_result_t) {
         }
 
         int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
+        if (allowSleep && !swallow && freshPowerPress) {
+            if (iceland_sleep_is_dark_charge && iceland_sleep_is_dark_charge()) {
+                if (iceland_sleep_exit_dark_charge) iceland_sleep_exit_dark_charge("power key");
+                swallow = 1;
+                __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
+            } else if (iceland_sleep_try_enter_dark_charge && iceland_sleep_try_enter_dark_charge()) {
+                swallow = 1;
+                __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
+            }
+        }
         if (swallow) {
             if (!swallowPowerState(&swallow, rawPower ? 1 : 0)) mask &= ~kReportPower;
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);

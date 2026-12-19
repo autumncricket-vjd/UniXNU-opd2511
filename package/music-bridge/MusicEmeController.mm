@@ -52,6 +52,7 @@ constexpr const char *kEmePlayerHtml = R"HTML(<!doctype html>
   let mediaSource = null;
   let sourceBuf = null;
   let loadedId = "";
+  let loadedAtMs = 0;
   let trackDur = 0;
   let initSeg = null;
   let segments = [];
@@ -369,34 +370,44 @@ constexpr const char *kEmePlayerHtml = R"HTML(<!doctype html>
       if (segments[i].start + segments[i].dur > startPos) { idx = i; break; }
       idx = i;
     }
-    for (let i = idx; i < segments.length; i++) {
-      if (myGen !== gen || ctl.signal.aborted || want.stop) return;
-      while (!isInitial && bufferedAhead(audio) > 25.0) {
-        await sleep(250);
+    try {
+      for (let i = idx; i < segments.length; i++) {
         if (myGen !== gen || ctl.signal.aborted || want.stop) return;
-      }
-      const bytes = await fetchRange(segments[i].url, segments[i].range, ctl.signal);
-      if (myGen !== gen || ctl.signal.aborted || want.stop) return;
-      await appendBuf(sourceBuf, bytes, ctl.signal);
-      if (isInitial && myGen === gen && !ctl.signal.aborted) {
-        isInitial = false;
-        loadedId = want.id;
-        audio.volume = want.vol;
-        if (want.pos > 0) { try { audio.currentTime = want.pos; } catch {} }
-        loadState = { token: want.token, id: want.id, status: "ok", error: "" };
-        if (want.stop) { stop(); return; }
-        if (want.play) {
-          audio.play().catch((e) => {
-            if (myGen === gen && !want.stop) {
-              loadState = { token: want.token, id: want.id, status: "error", error: "PLAY:" + String((e && e.message) || e) };
-            }
-          });
+        while (!isInitial && bufferedAhead(audio) > 25.0) {
+          await sleep(250);
+          if (myGen !== gen || ctl.signal.aborted || want.stop) return;
+        }
+        const bytes = await fetchRange(segments[i].url, segments[i].range, ctl.signal);
+        if (myGen !== gen || ctl.signal.aborted || want.stop) return;
+        await appendBuf(sourceBuf, bytes, ctl.signal);
+        if (isInitial && myGen === gen && !ctl.signal.aborted) {
+          isInitial = false;
+          loadedId = want.id;
+          loadedAtMs = Date.now();
+          audio.volume = want.vol;
+          if (want.pos > 0) { try { audio.currentTime = want.pos; } catch {} }
+          loadState = { token: want.token, id: want.id, status: "ok", error: "" };
+          if (want.stop) { stop(); return; }
+          if (want.play) {
+            audio.play().catch((e) => {
+              if (myGen === gen && !want.stop) {
+                loadedId = "";
+                loadedAtMs = 0;
+                loadState = { token: want.token, id: want.id, status: "error", error: "PLAY:" + String((e && e.message) || e) };
+              }
+            });
+          }
         }
       }
-    }
-    if (myGen === gen && !ctl.signal.aborted && !want.stop && mediaSource && mediaSource.readyState === "open") {
-      while (sourceBuf && sourceBuf.updating) await sleep(20);
-      try { if (mediaSource.readyState === "open") mediaSource.endOfStream(); } catch {}
+      if (myGen === gen && !ctl.signal.aborted && !want.stop && mediaSource && mediaSource.readyState === "open") {
+        while (sourceBuf && sourceBuf.updating) await sleep(20);
+        try { if (mediaSource.readyState === "open") mediaSource.endOfStream(); } catch {}
+      }
+    } catch (err) {
+      if (myGen !== gen || ctl.signal.aborted || want.stop) return;
+      loadedId = "";
+      loadedAtMs = 0;
+      loadState = { token: want.token, id: want.id, status: "error", error: "PUMP:" + String((err && err.message) || err) };
     }
   }
 
@@ -542,8 +553,22 @@ constexpr const char *kEmePlayerHtml = R"HTML(<!doctype html>
     lastPollMs = Date.now();
     want.stop = false;
     want.play = true;
+    // Signed Apple HLS CDN segment URLs & Widevine leases expire after prolonged pause/sleep.
+    if (loadedId && loadedAtMs > 0 && (Date.now() - loadedAtMs) > 20 * 60 * 1000) {
+      loadedId = "";
+      loadedAtMs = 0;
+      loadState = { token: want.token, id: want.id, status: "error", error: "STALE_SESSION" };
+      return "stale";
+    }
     if (loadedId && loadState.status === "ok" && audio) {
-      audio.play().catch(() => {});
+      const myGen = gen;
+      audio.play().catch((e) => {
+        if (myGen === gen && !want.stop) {
+          loadedId = "";
+          loadedAtMs = 0;
+          loadState = { token: want.token, id: want.id, status: "error", error: "RESUME:" + String((e && e.message) || e) };
+        }
+      });
       return "played";
     }
     return "deferred";
@@ -1207,6 +1232,7 @@ const char *opName(EmeCommandOp op) {
         case EmeCommandOp::Seek: return "seek";
         case EmeCommandOp::Volume: return "volume";
         case EmeCommandOp::Stop: return "stop";
+        case EmeCommandOp::SleepTeardown: return "sleep_teardown";
     }
     return "unknown";
 }
@@ -1829,6 +1855,13 @@ void MusicEmeController::stop() {
 void MusicEmeController::warmup() {
     EmeCommand c;
     c.op = EmeCommandOp::Warmup;
+    submitCommand(c);
+}
+
+void MusicEmeController::onSystemSleep(const std::string &reason) {
+    logLine("system sleep requested: " + reason);
+    EmeCommand c;
+    c.op = EmeCommandOp::SleepTeardown;
     submitCommand(c);
 }
 
@@ -2506,6 +2539,16 @@ void MusicEmeController::handleCommand(const EmeCommand &cmd) {
         snprintf(b, sizeof(b), "cmd seek %.1f", cmd.seekTime);
         logLine(b);
     }
+    if (cmd.op == EmeCommandOp::SleepTeardown) {
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            setDesiredPosLocked(estimateDesiredPosLocked(nowMono), false, nowMono);
+        }
+        teardownChrome("system sleep", true);
+        lastPollWall_ = 0.0;
+        lastPollMono_ = 0.0;
+        return;
+    }
     if (cmd.op == EmeCommandOp::Warmup) {
         if (loginMode_ && sessionAlive()) {
             return;
@@ -2709,8 +2752,30 @@ void MusicEmeController::handleLoadStatus(int pageToken, const std::string &page
 
 void MusicEmeController::pollOnce() {
     if (!sessionOpen_) {
+        lastPollWall_ = 0.0;
+        lastPollMono_ = 0.0;
         return;
     }
+    // Detect system sleep/wake clock jump: recycle headless Chrome so neither expired HLS CDN URLs
+    // nor wedged CoreAudio output handles survive across multi-hour sleep.
+    const double nowWall = wallSec();
+    const double nowMono = monotonicSec();
+    if (lastPollWall_ > 0.0 && lastPollMono_ > 0.0) {
+        const double wallDelta = nowWall - lastPollWall_;
+        const double monoDelta = nowMono - lastPollMono_;
+        if ((wallDelta - monoDelta) > 20.0 || wallDelta > 60.0) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "sleep/wake gap detected (wall=%.0fs mono=%.0fs); recycling chrome",
+                     wallDelta, monoDelta);
+            logLine(buf);
+            teardownChrome("system sleep/wake recycle", false);
+            lastPollWall_ = 0.0;
+            lastPollMono_ = 0.0;
+            return;
+        }
+    }
+    lastPollWall_ = nowWall;
+    lastPollMono_ = nowMono;
     if (procExited()) {
         teardownChrome("chrome exited", false);
         noteSessionLost();

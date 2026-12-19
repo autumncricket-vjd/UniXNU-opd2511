@@ -67,6 +67,7 @@ enum class EmeCommandOp {
     Seek,
     Volume,
     Stop,
+    SleepTeardown,
 };
 
 struct EmeCommand {
@@ -104,6 +105,7 @@ public:
     void setVolume(double volume);
     void stop();
     void warmup();
+    void onSystemSleep(const std::string &reason);
 
     EmeStateSnapshot getState() const;
     double estimateDesiredPosForTesting() const;
@@ -178,6 +180,8 @@ private:
     double launchBackoff_ = 0.0;
     double relaunchAfterMono_ = 0.0;
     double lastActivityMono_ = 0.0;
+    double lastPollWall_ = 0.0;
+    double lastPollMono_ = 0.0;
 
     // Desired playback intent (guarded by stateMu_ where read externally, mutated on worker):
     std::string desiredAdamId_;

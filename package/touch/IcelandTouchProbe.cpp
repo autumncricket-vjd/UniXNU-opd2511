@@ -309,17 +309,24 @@ void touchWorker(void *arg, wait_result_t) {
           infoRc, info.fw_ver, info.fw_type, info.fw_eventbuf_prot, info.pid,
           info.abs_x_max, info.abs_y_max, info.x_num, info.y_num);
 
-    // Coordinate poll loop (GPIO 158 falling/low-active IRQ poll at 5 ms active / 25 ms idle)
+    // Coordinate poll loop (4 ms while touching with 120 Hz deduplicated MOVE pacing, 5 ms post-lift, 25 ms idle)
     unsigned rotMode = 1u;  // Default: Android ROTATION_90 (90 deg CCW -> 3392x2400 landscape, USB-C right)
     unsigned flipMask = 0u;
     unsigned noiseFilterOn = 1u; // Charging common-mode anti-noise filter (default ON; icetouch_noise=0 disables)
+    unsigned moveMinMs = 8u;     // Min interval between continuous MOVE HID reports (8 ms = ~120 Hz 1:1 with DPU; 0 disables)
     (void)PE_parse_boot_argn("touch-rot", &rotMode, sizeof rotMode);
     (void)PE_parse_boot_argn("touch-flip", &flipMask, sizeof flipMask);
     (void)PE_parse_boot_argn("icetouch_noise", &noiseFilterOn, sizeof noiseFilterOn);
-    auto touchNowMs = []() -> uint64_t {
+    (void)PE_parse_boot_argn("touch-move-ms", &moveMinMs, sizeof moveMinMs);
+    if (moveMinMs > 33u) moveMinMs = 33u;
+    const uint64_t moveMinUs = (moveMinMs > 0u) ? ((uint64_t)moveMinMs * 1000ULL - 500ULL) : 0ULL;
+    auto touchNowUs = []() -> uint64_t {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-        return ns / 1000000ULL;
+        return ns / 1000ULL;
+    };
+    auto touchNowMs = [&]() -> uint64_t {
+        return touchNowUs() / 1000ULL;
     };
 
     auto recoverTouch = [&](const char *why, bool forceReload) -> bool {
@@ -376,6 +383,11 @@ void touchWorker(void *arg, wait_result_t) {
     struct iceland_tnoise tnoise;
     iceland_tnoise_reset(&tnoise);
     unsigned prevCount = 0;
+    unsigned lastPubCnt = 0;
+    uint64_t lastPubUs = 0ULL;
+    uint8_t lastPubId[NVT_MAX_FINGERS] = {};
+    uint16_t lastPubX[NVT_MAX_FINGERS] = {};
+    uint16_t lastPubY[NVT_MAX_FINGERS] = {};
     uint32_t totalPolls = 0, totalEvents = 0, readErrs = 0, consecErrs = 0, wakeEvents = 8u, noiseLogged = 0u;
     __atomic_store_n(&gTouchWorkerReady, 1u, __ATOMIC_RELEASE);
     for (;;) {
@@ -384,6 +396,8 @@ void touchWorker(void *arg, wait_result_t) {
                 publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);
                 prevCount = 0u;
             }
+            lastPubCnt = 0u;
+            lastPubUs = 0ULL;
             iceland_tnoise_reset(&tnoise);
             __atomic_store_n(&gTouchPaused, 1u, __ATOMIC_RELEASE);
             while (__atomic_load_n(&gTouchAsleep, __ATOMIC_ACQUIRE) != 0u) {
@@ -402,8 +416,8 @@ void touchWorker(void *arg, wait_result_t) {
             continue;
         }
         uint32_t irqLevel = rd32(s->tlmmIrq.va, 4u) & 1u;
-        // Unconditionally poll NT36536 coordinate buffer at 125 Hz (8 ms): NT36536 INT (GPIO 158) is a short
-        // falling-edge pulse that 8 ms level-sampling can miss completely! A 65-byte SPI read takes ~130 us.
+        // Unconditionally poll NT36536 coordinate buffer: NT36536 INT (GPIO 158) is a short
+        // falling-edge pulse that level-sampling can miss. A 65-byte SPI read takes ~130 us.
         unsigned cnt = 0;
         int rrc = nvt_read_coords_nt36536(&s->chip, fingers, &cnt, raw);
         if (rrc == 0) {
@@ -429,24 +443,59 @@ void touchWorker(void *arg, wait_result_t) {
                 if (noiseAct == ICELAND_TNOISE_LIFT && prevCount > 0u) {
                     publishFingers(fingers, 0u, rotMode, flipMask, nullptr, nullptr);
                     prevCount = 0u;
+                    lastPubCnt = 0u;
+                    lastPubUs = 0ULL;
                 }
                 cnt = 0u;
             } else if (cnt > 0u || prevCount > 0u) {
-                uint32_t hx = 0, hy = 0;
                 if (cnt > 0u && &iceland_input_boost) iceland_input_boost(260u);
-                publishFingers(fingers, cnt, rotMode, flipMask, &hx, &hy);
-                if (cnt != prevCount || (totalEvents < 12u && cnt > 0u) || (wakeEvents < 6u && cnt > 0u)) {
-                    const int hidRc = (&native_hid_input_results) ? native_hid_input_results[6] : -999;
-                    if (wakeEvents < 6u && cnt > 0u) {
-                        ++wakeEvents;
-                        iceland_power_log("iceland-touch: wake-event #%u fingers=%u raw=(%u,%u) hid=(%u,%u) rep=%u hid_rc=%d\n",
-                                          wakeEvents, cnt,
-                                          fingers[0].x, fingers[0].y, hx, hy,
-                                          native_touch_hid_reports, hidRc);
-                    } else if (totalEvents < 12u || cnt != prevCount) {
-                        iceland_power_log("iceland-touch: event #%u fingers=%u raw=(%u,%u) hid=(%u,%u)\n",
-                                          ++totalEvents, cnt,
-                                          cnt ? fingers[0].x : 0u, cnt ? fingers[0].y : 0u, hx, hy);
+                const uint64_t nowUs = touchNowUs();
+                // Always emit down / up / finger-count transitions immediately (0 ms delay).
+                // For continuous MOVE frames, deduplicate identical sub-pixel coordinates (<= 0.2 px)
+                // and pace to 1 report per 120 Hz display frame (default 8 ms) so macOS 27.3
+                // BKHIDDirectTouchEventProcessor / Gestures.framework never starves WindowServer.
+                bool shouldPub = (cnt != prevCount);
+                if (!shouldPub && cnt > 0u) {
+                    const unsigned ncmp = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
+                    bool moved = (ncmp != lastPubCnt);
+                    for (unsigned i = 0u; !moved && i < ncmp; ++i) {
+                        const uint32_t dx = (fingers[i].x >= lastPubX[i])
+                            ? (uint32_t)(fingers[i].x - lastPubX[i])
+                            : (uint32_t)(lastPubX[i] - fingers[i].x);
+                        const uint32_t dy = (fingers[i].y >= lastPubY[i])
+                            ? (uint32_t)(fingers[i].y - lastPubY[i])
+                            : (uint32_t)(lastPubY[i] - fingers[i].y);
+                        if (fingers[i].id != lastPubId[i] || dx > 2u || dy > 2u) {
+                            moved = true;
+                        }
+                    }
+                    if (moved && (moveMinUs == 0ULL || (nowUs - lastPubUs) >= moveMinUs)) {
+                        shouldPub = true;
+                    }
+                }
+                if (shouldPub) {
+                    uint32_t hx = 0, hy = 0;
+                    publishFingers(fingers, cnt, rotMode, flipMask, &hx, &hy);
+                    lastPubUs = nowUs;
+                    lastPubCnt = (cnt <= NVT_MAX_FINGERS) ? cnt : NVT_MAX_FINGERS;
+                    for (unsigned i = 0u; i < lastPubCnt; ++i) {
+                        lastPubId[i] = fingers[i].id;
+                        lastPubX[i] = fingers[i].x;
+                        lastPubY[i] = fingers[i].y;
+                    }
+                    if (cnt != prevCount || (totalEvents < 12u && cnt > 0u) || (wakeEvents < 6u && cnt > 0u)) {
+                        const int hidRc = (&native_hid_input_results) ? native_hid_input_results[6] : -999;
+                        if (wakeEvents < 6u && cnt > 0u) {
+                            ++wakeEvents;
+                            iceland_power_log("iceland-touch: wake-event #%u fingers=%u raw=(%u,%u) hid=(%u,%u) rep=%u hid_rc=%d\n",
+                                              wakeEvents, cnt,
+                                              fingers[0].x, fingers[0].y, hx, hy,
+                                              native_touch_hid_reports, hidRc);
+                        } else if (totalEvents < 12u || cnt != prevCount) {
+                            iceland_power_log("iceland-touch: event #%u fingers=%u raw=(%u,%u) hid=(%u,%u)\n",
+                                              ++totalEvents, cnt,
+                                              cnt ? fingers[0].x : 0u, cnt ? fingers[0].y : 0u, hx, hy);
+                        }
                     }
                 }
                 prevCount = cnt;
@@ -463,8 +512,8 @@ void touchWorker(void *arg, wait_result_t) {
             }
         }
         if (++totalPolls == 1u) {
-            iceland_power_log("iceland-touch: READY scanning (irq_pin158=%u, PID=0x%04x, ver=0x%02x, rot=%u, flip=%u, poll=adaptive)\n",
-                              irqLevel, info.pid, info.fw_ver, rotMode, flipMask);
+            iceland_power_log("iceland-touch: READY scanning (irq_pin158=%u, PID=0x%04x, ver=0x%02x, rot=%u, flip=%u, move_ms=%u)\n",
+                              irqLevel, info.pid, info.fw_ver, rotMode, flipMask, moveMinMs);
         }
         static uint32_t idlePolls = 0u;
         if (cnt > 0u || prevCount > 0u || irqLevel == 0u) {
@@ -472,10 +521,9 @@ void touchWorker(void *arg, wait_result_t) {
         } else if (idlePolls < 450u) {
             ++idlePolls;
         }
-        // Poll at 5 ms (~180-200 Hz) while touching & for ~2 s after lift so every 8.33 ms (120 Hz)
-        // VSync frame is guaranteed a fresh touch coordinate with zero beat-frequency drag stutter;
-        // drop to 25 ms (40 Hz) in deep idle to save SPI/CPU wakeups.
-        IOSleep(idlePolls >= 400u ? 25u : 5u);
+        // Poll at 4 ms while touching (pairs cleanly with 7.5 ms MOVE gate -> steady ~120 Hz unique reports
+        // and <= 4 ms lift/tap latency), 5 ms for ~2 s post-lift, and 25 ms in deep idle.
+        IOSleep(cnt > 0u ? 4u : (idlePolls >= 400u ? 25u : 5u));
     }
 }
 }  // namespace

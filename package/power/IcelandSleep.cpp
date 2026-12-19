@@ -55,10 +55,17 @@ int iceland_buttons_sleep_check(void) __attribute__((weak_import));
 bool iceland_buttons_irq_ready(void) __attribute__((weak_import));
 void iceland_buttons_get_stats(uint32_t *irqs, uint32_t *foreign, uint32_t *spurious) __attribute__((weak_import));
 void iceland_backlight_sleep(bool dark) __attribute__((weak_import));
+void iceland_backlight_clamshell_dark(bool dark) __attribute__((weak_import));
 void iceland_audio_sleep(void) __attribute__((weak_import));
 void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
 void iceland_wifi_net_sleep(bool asleep) __attribute__((weak_import));
 void iceland_supervooc_sleep(bool entering) __attribute__((weak_import));
+bool iceland_supervooc_want_standby_charge(void) __attribute__((weak_import));
+void iceland_battmgr_prepare_sleep_fastcharge(void) __attribute__((weak_import));
+bool iceland_sleep_is_dark_charge(void);
+bool iceland_sleep_try_enter_dark_charge(void);
+void iceland_sleep_exit_dark_charge(const char *reason);
+void iceland_sleep_supervooc_tick(bool wantStandbyCharge);
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_sleep_probe(void);
 volatile int32_t iceland_sleep_stats[8];
@@ -87,6 +94,15 @@ bool gTlmmPass = true;
 uint32_t gSavedCfg[kTlmmPins] = {};
 uint32_t gAsleepCfg[kTlmmPins] = {};
 volatile int gWakeSource = WakeNone;
+volatile uint32_t gDarkChargeStandby = 0;
+uint64_t gDarkChargeIdleSinceMs = 0;
+uint64_t gLastVetoLogMs = 0;
+
+uint64_t sleepNowMs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ULL;
+}
 
 const uint32_t kWakeSpis[] = { kPowerIntid };
 
@@ -183,14 +199,30 @@ IOReturn capabilityChange(void *, void *, natural_t message, IOService *, void *
 IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
+    case kIOMessageCanSystemSleep: {
+        if (iceland_supervooc_want_standby_charge && iceland_supervooc_want_standby_charge()) {
+            const uint64_t now = sleepNowMs();
+            if (gLastVetoLogMs == 0 || (now - gLastVetoLogMs) >= 60000ULL) {
+                gLastVetoLogMs = now;
+                iceland_power_log("[sleep] deferring idle system sleep while SuperVOOC fast-charging (<90%%)\n");
+            }
+            return kIOReturnBusy;
+        }
+        break;
+    }
     case kIOMessageSystemWillSleep: {
         iceland_sleep_stats[6] = iceland_sleep_stats[6] + 1;
         const bool pwrArmed = iceland_buttons_irq_ready && iceland_buttons_irq_ready();
         iceland_power_log("[sleep] entering system sleep (power_irq=%s tlmm_mask=%u)\n",
                           pwrArmed ? "yes" : "NO", gTlmmPass ? 1u : 0u);
-        if (iceland_supervooc_sleep) iceland_supervooc_sleep(true);
-        if (iceland_touch_sleep) iceland_touch_sleep(true);
+        // Set gSystemAsleep=1 before clearing dark-charge clamshell flag so panel stays dark with zero flash.
         if (iceland_backlight_sleep) iceland_backlight_sleep(true);
+        __atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
+        gDarkChargeIdleSinceMs = 0;
+        if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
+        if (iceland_supervooc_sleep) iceland_supervooc_sleep(true);
+        if (iceland_battmgr_prepare_sleep_fastcharge) iceland_battmgr_prepare_sleep_fastcharge();
+        if (iceland_touch_sleep) iceland_touch_sleep(true);
         if (iceland_audio_sleep) iceland_audio_sleep();
         break;
     }
@@ -201,6 +233,9 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         break;
     case kIOMessageSystemHasPoweredOn: {
         iceland_sleep_stats[7] = iceland_sleep_stats[7] + 1;
+        __atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
+        gDarkChargeIdleSinceMs = 0;
+        if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
         uint32_t btnIrqs = 0, btnForeign = 0, btnSpurious = 0;
         if (iceland_buttons_get_stats) iceland_buttons_get_stats(&btnIrqs, &btnForeign, &btnSpurious);
         if (&armcpu_sleep_stats) {
@@ -299,6 +334,66 @@ void sleepInitThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 }  // namespace
+
+extern "C" bool iceland_sleep_is_dark_charge(void) {
+    return __atomic_load_n(&gDarkChargeStandby, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" bool iceland_sleep_try_enter_dark_charge(void) {
+    if (!iceland_supervooc_want_standby_charge || !iceland_supervooc_want_standby_charge()) {
+        return false;
+    }
+    __atomic_store_n(&gDarkChargeStandby, 1u, __ATOMIC_RELEASE);
+    gDarkChargeIdleSinceMs = 0;
+    if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(true);
+    if (iceland_touch_sleep) iceland_touch_sleep(true);
+    iceland_power_log("[sleep] SuperVOOC active -> screen-off fast-charge standby (67W CP kept alive)\n");
+    return true;
+}
+
+extern "C" void iceland_sleep_exit_dark_charge(const char *reason) {
+    if (__atomic_exchange_n(&gDarkChargeStandby, 0u, __ATOMIC_ACQ_REL) == 0u) {
+        return;
+    }
+    gDarkChargeIdleSinceMs = 0;
+    if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
+    if (iceland_touch_sleep) iceland_touch_sleep(false);
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        root->requestUserActive(root, "iceland power key");
+    }
+    iceland_power_log("[sleep] exited SuperVOOC screen-off standby (%s)\n", reason ? reason : "wake");
+}
+
+extern "C" void iceland_sleep_supervooc_tick(bool wantStandbyCharge) {
+    if (__atomic_load_n(&gDarkChargeStandby, __ATOMIC_ACQUIRE) == 0u) {
+        gDarkChargeIdleSinceMs = 0;
+        return;
+    }
+    if (wantStandbyCharge) {
+        gDarkChargeIdleSinceMs = 0;
+        return;
+    }
+    const uint64_t now = sleepNowMs();
+    if (gDarkChargeIdleSinceMs == 0) {
+        gDarkChargeIdleSinceMs = now;
+        return;
+    }
+    if ((now - gDarkChargeIdleSinceMs) < 2500ULL) {
+        return;
+    }
+    if (__atomic_exchange_n(&gDarkChargeStandby, 0u, __ATOMIC_ACQ_REL) != 0u) {
+        gDarkChargeIdleSinceMs = 0;
+        iceland_power_log("[sleep] SuperVOOC standby finished/unplugged -> entering deep sleep\n");
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            // Keep gClamshellDark=1 across the brief handoff; kIOMessageSystemWillSleep sets gSystemAsleep=1
+            // and clears gClamshellDark with zero panel flash.
+            root->receivePowerNotification(kIOPMSleepNow);
+        } else {
+            if (iceland_backlight_clamshell_dark) iceland_backlight_clamshell_dark(false);
+            if (iceland_touch_sleep) iceland_touch_sleep(false);
+        }
+    }
+}
 
 extern "C" void iceland_sleep_probe(void) {
     unsigned enabled = 0;

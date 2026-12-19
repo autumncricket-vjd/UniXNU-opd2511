@@ -43,6 +43,8 @@ void iceland_supervooc_probe(void);
 void iceland_supervooc_quiesce(void);
 void iceland_supervooc_sleep(bool entering);
 bool iceland_supervooc_is_active(void);
+bool iceland_supervooc_want_standby_charge(void);
+void iceland_sleep_supervooc_tick(bool wantStandbyCharge) __attribute__((weak_import));
 int iceland_wcd939x_ensure_usb(void);
 int iceland_usb_power_get(void) __attribute__((weak_import));
 bool iceland_usb_is_host(void) __attribute__((weak_import));
@@ -1791,6 +1793,7 @@ void superVoocWorker(void *, wait_result_t) {
     uint32_t sampleCount = 0;
     uint64_t nextRetryMs = 0ULL;
     uint32_t faultRetries = 0u;
+    uint32_t noHsRetries = 0u;
     bool prevOnline = false;
 
     while (!__atomic_load_n(&s->stopFlag, __ATOMIC_ACQUIRE)) {
@@ -1833,6 +1836,7 @@ void superVoocWorker(void *, wait_result_t) {
             if (!online) {
                 prevOnline = false;
                 faultRetries = 0u;
+                noHsRetries = 0u;
                 s->telem.hs_rx       = 0u;
                 s->telem.hs_flag     = 0u;
                 s->telem.hs_hits     = 0u;
@@ -1849,22 +1853,37 @@ void superVoocWorker(void *, wait_result_t) {
                 const bool guardAllowsNow = checkCpSafetyGuard(s, bmSoc,
                                                                (s->telem.vbat_mv > 2500) ? s->telem.vbat_mv : bmVbat,
                                                                bmTemp);
-                const bool needInitialId = (s->telem.hs_rx == 0u);
+                const bool needInitialId = (s->telem.hs_rx == 0u && noHsRetries < 2u);
                 const bool canPromoteFromHold = (s->telem.stage == kSvoocStageGuardHold && guardAllowsNow);
                 const bool canRetryFault = (s->telem.stage == kSvoocStageFaultExit && guardAllowsNow && faultRetries < 3u);
 
                 if (plugEvent) {
                     // Brief 1.5s settle on fresh plug so SOCCP/Type-C/UCSI finish initial enumeration.
+                    noHsRetries = 0u;
                     nextRetryMs = tNow + 1500ULL;
                 } else if ((needInitialId || canPromoteFromHold || canRetryFault) && tNow >= nextRetryMs) {
                     if (canRetryFault) faultRetries++;
                     bool sawVooc = runSuperVoocSession(s);
-                    // Back off 30s if non-VOOC charger or guard-held; 5s after a transient fault/VBUS-reset exit.
-                    nextRetryMs = nowMs() + ((s->telem.stage == kSvoocStageFaultExit) ? 5000ULL : (sawVooc ? 30000ULL : 20000ULL));
+                    if (sawVooc) {
+                        noHsRetries = 0u;
+                        nextRetryMs = nowMs() + ((s->telem.stage == kSvoocStageFaultExit) ? 5000ULL : 30000ULL);
+                    } else {
+                        noHsRetries++;
+                        if (noHsRetries >= 2u) {
+                            iceland_power_log("[svooc] non-VOOC charger confirmed after %u attempts (vbus=%dmV); stopping probes until replug\n",
+                                              noHsRetries, s->telem.vbus_mv);
+                        } else {
+                            // Single fallback retry 4s later in case a real SuperVOOC brick settled slowly.
+                            nextRetryMs = nowMs() + 4000ULL;
+                        }
+                    }
                 }
             } else {
                 prevOnline = true;
             }
+        }
+        if (iceland_sleep_supervooc_tick) {
+            iceland_sleep_supervooc_tick(iceland_supervooc_want_standby_charge());
         }
         if (sOk) {
             uint8_t sr07 = 0;
@@ -1979,6 +1998,33 @@ extern "C" void iceland_wcd939x_dp_close(void) {
 extern "C" bool iceland_supervooc_is_active(void) {
     SuperVoocCtx *s = gSvooc;
     return s && (__atomic_load_n(&s->activeFlag, __ATOMIC_ACQUIRE) != 0u);
+}
+
+extern "C" bool iceland_supervooc_want_standby_charge(void) {
+    SuperVoocCtx *s = gSvooc;
+    if (!s || !s->telem.probed || !s->allowCpBootArg) return false;
+    if (__atomic_load_n(&s->stopFlag, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (__atomic_load_n(&s->sleepFlag, __ATOMIC_ACQUIRE) != 0u) return false;
+    if (&iceland_usb_is_host && iceland_usb_is_host()) return false;
+
+    int bmSoc = 50, bmVbat = 4000, bmTemp = 25, bmUsbType = 0, bmVbus = 0;
+    if (&iceland_battmgr_get_live_state) {
+        (void)iceland_battmgr_get_live_state(&bmSoc, &bmVbat, nullptr, &bmTemp, &bmUsbType, &bmVbus);
+    }
+    const int32_t vbusMv = (s->telem.vbus_mv > 0) ? s->telem.vbus_mv : bmVbus;
+    if (vbusMv <= 4200) return false;
+    const int32_t vbatMv = (s->telem.vbat_mv > 2500) ? s->telem.vbat_mv : bmVbat;
+    if (!checkCpSafetyGuard(s, bmSoc, vbatMv, bmTemp)) return false;
+
+    if (__atomic_load_n(&s->activeFlag, __ATOMIC_ACQUIRE) != 0u) return true;
+    const uint8_t stg = s->telem.stage;
+    if (stg == kSvoocStageHandshake || stg == kSvoocStageNegotiate ||
+        stg == kSvoocStageVbusRamp || stg == kSvoocStageSingleCp || stg == kSvoocStageDualCp) {
+        return true;
+    }
+    if (s->telem.hs_rx != 0u && stg != kSvoocStageGuardHold) return true;
+    if (&iceland_battmgr_is_pd_svooc && iceland_battmgr_is_pd_svooc() > 0) return true;
+    return false;
 }
 
 extern "C" int iceland_supervooc_get_telemetry(IcelandSuperVoocTelemetry *out) {
