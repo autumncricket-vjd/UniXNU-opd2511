@@ -142,14 +142,28 @@ struct BtH4Parser {
     uint8_t  buf[264]; // full HCI event payload or prefix of ACL/CMD packet
 };
 
+struct BtTxFramer {
+    uint8_t  state;   // 0=boundary, 1=cmd hdr, 2=cmd body, 3=other hdr, 4=other body
+    uint8_t  type;
+    uint8_t  hdrNeed;
+    uint8_t  hdrGot;
+    uint8_t  hdr[4];
+    uint32_t bodyRem;
+    uint32_t cmdLen;
+    uint8_t  cmdBuf[260];
+};
+
 struct BtLeAssist {
     static constexpr uint32_t kMaxLinks = 8u;
     bool       enabled;
+    bool       fastInterval;
     BtLeLink   links[kMaxLinks];
     BtH4Parser rxH4;
     BtH4Parser txH4;
+    BtTxFramer txFramer;
     uint32_t   injLen;
     uint32_t   injPhy;
+    uint32_t   fastRewrites;
     uint32_t   logged;
 };
 
@@ -204,11 +218,30 @@ void btLeOnRxEvent(BtLeAssist &le, const uint8_t *ev, uint32_t len) {
     if ((sub == 0x01u || sub == 0x0au || sub == 0x29u) && len >= 6u) { // LE (Enhanced) Connection Complete
         if (ev[3] != 0u) return;
         const uint32_t h1 = (((uint32_t)ev[4] | ((uint32_t)ev[5] << 8)) & 0xfffu) + 1u;
+        const uint32_t off = (sub == 0x01u) ? 14u : 26u;
+        if (len >= off + 6u && le.logged++ < 64u) {
+            const uint32_t iv = (uint32_t)ev[off] | ((uint32_t)ev[off + 1u] << 8);
+            const uint32_t lat = (uint32_t)ev[off + 2u] | ((uint32_t)ev[off + 3u] << 8);
+            const uint32_t to = (uint32_t)ev[off + 4u] | ((uint32_t)ev[off + 5u] << 8);
+            const uint32_t ms100 = iv * 125u;
+            iceland_power_log("iceland-bt: le-conn sub=0x%02x h=0x%03x int=%u(%u.%02ums) lat=%u to=%u\n",
+                              sub, h1 - 1u, iv, ms100 / 100u, ms100 % 100u, lat, to);
+        }
         BtLeLink *s = btLeFind(le, h1);
         if (!s) s = btLeFind(le, 0u);
         if (!s) return;
         memset(s, 0, sizeof(*s));
         s->h1 = h1;
+    } else if (sub == 0x03u && len >= 12u) { // LE Connection Update Complete
+        if (ev[3] == 0u && le.logged++ < 64u) {
+            const uint32_t h = ((uint32_t)ev[4] | ((uint32_t)ev[5] << 8)) & 0xfffu;
+            const uint32_t iv = (uint32_t)ev[6] | ((uint32_t)ev[7] << 8);
+            const uint32_t lat = (uint32_t)ev[8] | ((uint32_t)ev[9] << 8);
+            const uint32_t to = (uint32_t)ev[10] | ((uint32_t)ev[11] << 8);
+            const uint32_t ms100 = iv * 125u;
+            iceland_power_log("iceland-bt: le-upd h=0x%03x int=%u(%u.%02ums) lat=%u to=%u\n",
+                              h, iv, ms100 / 100u, ms100 % 100u, lat, to);
+        }
     } else if (sub == 0x04u && len >= 14u) { // LE Read Remote Features Complete
         if (ev[3] != 0u) return;
         const uint32_t h1 = (((uint32_t)ev[4] | ((uint32_t)ev[5] << 8)) & 0xfffu) + 1u;
@@ -450,6 +483,142 @@ bool uartTxBytes(uintptr_t seVa, const uint8_t *buf, uint32_t len, BtCtx *rxDrai
     }
     native_bt_stats[6] += len;
     return false;
+}
+
+// Tighten macOS bluetoothd's 15ms+ third-party BLE HID connection intervals to 7.5..8.75ms (114..133 Hz)
+// transparently on the H4 TX wire (guarded by boot-arg icebt_le_fast=1).
+void btLeTightenRange(BtLeAssist &le, uint16_t opcode, uint8_t *pMin, uint8_t *pMax, uint8_t *pLat) {
+    const uint16_t minInt = (uint16_t)pMin[0] | ((uint16_t)pMin[1] << 8);
+    const uint16_t maxInt = (uint16_t)pMax[0] | ((uint16_t)pMax[1] << 8);
+    const uint16_t lat    = (uint16_t)pLat[0] | ((uint16_t)pLat[1] << 8);
+    // Target standard HID/mouse intervals (min 7.5..50ms, max 10..80ms); leave long idle links untouched.
+    if (minInt >= 0x0006u && maxInt >= 0x0008u && minInt <= 0x0028u && maxInt <= 0x0040u) {
+        const uint16_t newMin = 0x0006u; // 7.50 ms (133.3 Hz)
+        const uint16_t newMax = 0x0007u; // 8.75 ms (114.3 Hz)
+        const uint16_t newLat = (lat <= 6u) ? 0u : lat;
+        pMin[0] = (uint8_t)(newMin & 0xffu); pMin[1] = (uint8_t)(newMin >> 8);
+        pMax[0] = (uint8_t)(newMax & 0xffu); pMax[1] = (uint8_t)(newMax >> 8);
+        pLat[0] = (uint8_t)(newLat & 0xffu); pLat[1] = (uint8_t)(newLat >> 8);
+        le.fastRewrites++;
+        if (le.logged++ < 64u) {
+            iceland_power_log("iceland-bt: le-fast op=0x%04x int %u..%u->%u..%u lat %u->%u\n",
+                              opcode, minInt, maxInt, newMin, newMax, lat, newLat);
+        }
+    }
+}
+
+void btLeRewriteTxCmd(BtLeAssist &le, uint8_t *cmd, uint32_t totalLen) {
+    if (!le.fastInterval || totalLen < 4u || cmd[0] != 0x01u) return;
+    const uint16_t opcode = (uint16_t)cmd[1] | ((uint16_t)cmd[2] << 8);
+    const uint8_t plen = cmd[3];
+    if (totalLen != 4u + (uint32_t)plen) return;
+    uint8_t *p = cmd + 4u;
+    if (opcode == 0x200du && plen == 25u) {
+        // HCI_LE_Create_Connection: minInt@13, maxInt@15, maxLat@17
+        btLeTightenRange(le, opcode, p + 13u, p + 15u, p + 17u);
+    } else if (opcode == 0x2043u && plen >= 26u) {
+        // HCI_LE_Extended_Create_Connection v1: Initiating_PHYs@9, 16-byte per-PHY blocks starting @10
+        const uint8_t phys = p[9];
+        const uint32_t nPhys = ((phys & 1u) ? 1u : 0u) + ((phys & 2u) ? 1u : 0u) + ((phys & 4u) ? 1u : 0u);
+        if (nPhys > 0u && (uint32_t)plen == 10u + 16u * nPhys) {
+            for (uint32_t k = 0u; k < nPhys; ++k) {
+                uint8_t *blk = p + 10u + 16u * k;
+                btLeTightenRange(le, opcode, blk + 4u, blk + 6u, blk + 8u);
+            }
+        }
+    } else if ((opcode == 0x2013u || opcode == 0x2020u) && plen == 14u) {
+        // HCI_LE_Connection_Update / HCI_LE_Remote_Connection_Parameter_Request_Reply: minInt@2, maxInt@4, maxLat@6
+        btLeTightenRange(le, opcode, p + 2u, p + 4u, p + 6u);
+    }
+}
+
+void btTxSendFramed(BtCtx *b, const uint8_t *data, uint32_t len) {
+    if (!b->le.fastInterval) {
+        (void)uartTxBytes(b->se.va, data, len, b);
+        return;
+    }
+    BtTxFramer &f = b->le.txFramer;
+    uint32_t i = 0u;
+    while (i < len) {
+        if (f.state == 0u) {
+            const uint8_t ch = data[i];
+            if (ch == 0x01u) {
+                f.type = ch;
+                f.hdrNeed = 3u;
+                f.hdrGot = 0u;
+                f.cmdBuf[0] = ch;
+                f.cmdLen = 1u;
+                f.state = 1u;
+                i++;
+                continue;
+            }
+            if (ch == 0x02u || ch == 0x05u) {
+                f.type = ch; f.hdrNeed = 4u; f.hdrGot = 0u; f.state = 3u;
+                (void)uartTxBytes(b->se.va, &data[i], 1u, b);
+                i++;
+                continue;
+            }
+            if (ch == 0x03u) {
+                f.type = ch; f.hdrNeed = 3u; f.hdrGot = 0u; f.state = 3u;
+                (void)uartTxBytes(b->se.va, &data[i], 1u, b);
+                i++;
+                continue;
+            }
+            // Unknown/padding single byte: pass through unchanged
+            (void)uartTxBytes(b->se.va, &data[i], 1u, b);
+            i++;
+        } else if (f.state == 1u) {
+            const uint8_t ch = data[i++];
+            f.hdr[f.hdrGot++] = ch;
+            if (f.cmdLen < sizeof(f.cmdBuf)) f.cmdBuf[f.cmdLen++] = ch;
+            if (f.hdrGot == f.hdrNeed) {
+                f.bodyRem = f.hdr[2];
+                if (f.bodyRem == 0u) {
+                    btLeRewriteTxCmd(b->le, f.cmdBuf, f.cmdLen);
+                    (void)uartTxBytes(b->se.va, f.cmdBuf, f.cmdLen, b);
+                    f.state = 0u;
+                } else {
+                    f.state = 2u;
+                }
+            }
+        } else if (f.state == 2u) {
+            uint32_t take = len - i;
+            if (take > f.bodyRem) take = f.bodyRem;
+            if (f.cmdLen + take <= sizeof(f.cmdBuf)) {
+                memcpy(f.cmdBuf + f.cmdLen, data + i, take);
+                f.cmdLen += take;
+            }
+            i += take;
+            f.bodyRem -= take;
+            if (f.bodyRem == 0u) {
+                btLeRewriteTxCmd(b->le, f.cmdBuf, f.cmdLen);
+                (void)uartTxBytes(b->se.va, f.cmdBuf, f.cmdLen, b);
+                f.state = 0u;
+            }
+        } else if (f.state == 3u) {
+            uint32_t take = len - i;
+            const uint32_t need = (uint32_t)f.hdrNeed - (uint32_t)f.hdrGot;
+            if (take > need) take = need;
+            memcpy(f.hdr + f.hdrGot, data + i, take);
+            (void)uartTxBytes(b->se.va, data + i, take, b);
+            f.hdrGot += (uint8_t)take;
+            i += take;
+            if (f.hdrGot == f.hdrNeed) {
+                if (f.type == 0x03u) f.bodyRem = f.hdr[2];
+                else if (f.type == 0x02u) f.bodyRem = (uint32_t)f.hdr[2] | ((uint32_t)f.hdr[3] << 8);
+                else f.bodyRem = (uint32_t)f.hdr[2] | (((uint32_t)f.hdr[3] & 0x3fu) << 8);
+                f.state = (f.bodyRem == 0u) ? 0u : 4u;
+            }
+        } else {
+            // state == 4: forward non-command payload bytes contiguously
+            uint32_t take = len - i;
+            if (take > f.bodyRem) take = f.bodyRem;
+            (void)uartTxBytes(b->se.va, data + i, take, b);
+            i += take;
+            f.bodyRem -= take;
+            if (f.bodyRem == 0u) f.state = 0u;
+        }
+    }
 }
 
 uint32_t uartRxDrain(uintptr_t seVa, uint8_t *out, uint32_t cap) {
@@ -781,6 +950,9 @@ void btWorker(void *arg, wait_result_t) {
     unsigned lerdy = 1u;
     (void)PE_parse_boot_argn("icebt_lerdy", &lerdy, sizeof(lerdy));
     b->le.enabled = (lerdy != 0u);
+    unsigned leFast = 1u;
+    (void)PE_parse_boot_argn("icebt_le_fast", &leFast, sizeof(leFast));
+    b->le.fastInterval = (leFast != 0u);
     gBt = b;
 
     // 1. Register /dev/cu.BLTH BSD TTY front-end AND publish early /arm-io/bluetooth before launchd starts
@@ -1104,8 +1276,8 @@ void btWorker(void *arg, wait_result_t) {
 
     // Configure hardware CTS/RTS flow control and attach QUP3 SE5 UART18 IRQ (GIC SPI 587 = INTID 619)
     if (b->uartReady) {
-        wr32(b->se.va, kGeniRxWm, 2u);
-        wr32(b->se.va, kGeniRxStale, 160u);
+        wr32(b->se.va, kGeniRxWm, 1u);
+        wr32(b->se.va, kGeniRxStale, 32u);
         wr32(b->se.va, kGeniRxRfrWm, 8u);
         wr32(b->se.va, kGeniTxCfg, 0u);     // honor WCN786x CTS
         wr32(b->se.va, kGeniManualRfr, 0u); // hardware RTS auto-flow
@@ -1176,19 +1348,19 @@ void btWorker(void *arg, wait_result_t) {
             const uint32_t txN = qbt_transport_tx_take(txBuf, sizeof(txBuf));
             if (txN > 0u) {
                 btH4Feed(b->le.txH4, b->le, false, txBuf, txN);
-                (void)uartTxBytes(b->se.va, txBuf, txN, b);
+                btTxSendFramed(b, txBuf, txN);
                 txTotal += txN;
                 activeWork = true;
             }
         }
         if (nowMs() - lastStatMs >= 30000ULL) {
             lastStatMs = nowMs();
-            iceland_power_log("iceland-bt: H4 bridge active=%d fw=%d baud=%u irq=%d(%llu) tx=%llu rx=%llu rxQ=%u(max=%u) bp=%llu err=%llu lerdy=(%u/%u)\n",
+            iceland_power_log("iceland-bt: H4 bridge active=%d fw=%d baud=%u irq=%d(%llu) tx=%llu rx=%llu rxQ=%u(max=%u) bp=%llu err=%llu lerdy=(%u/%u) lefast=%u\n",
                               qbt_transport_active() ? 1 : 0, b->fwLoaded ? 1 : 0, b->activeBaud,
                               b->irqAttached ? 1 : 0, (unsigned long long)b->irqCount,
                               (unsigned long long)txTotal, (unsigned long long)rxTotal,
                               b->rxLen, b->rxMaxLen, (unsigned long long)b->rxBackp, (unsigned long long)b->lineErrs,
-                              b->le.injLen, b->le.injPhy);
+                              b->le.injLen, b->le.injPhy, b->le.fastRewrites);
         }
         if (!activeWork) {
             if (b->uartReady && b->irqAttached && !b->rtsPaused && b->rxLen == 0u) {
