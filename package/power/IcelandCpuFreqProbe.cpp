@@ -45,6 +45,8 @@ volatile uint64_t gBootBoostUntilNs = 0;
 volatile uint64_t gInputBoostUntilNs = 0;
 volatile uint64_t gGpuLightUntilNs = 0;
 volatile uint64_t gGpuHeavyUntilNs = 0;
+volatile uint64_t gWakeCapUntilNs = 0;
+volatile uint32_t gWakeFreshSample = 0;
 volatile int32_t  gSocMaxTempDeci = 450;
 volatile uint32_t gBoostWait = 0;
 volatile uint32_t gCpuSleepLocked = 0;
@@ -364,9 +366,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
             domTarget[0] > 15u ? 15u : 6u,
             domTarget[1] > 13u ? 13u : 5u,
         };
-        const uint32_t inputFloor[2]    = { pctLvl(0, 82u), pctLvl(1, 80u) };
-        const uint32_t gpuLightFloor[2] = { pctLvl(0, 76u), pctLvl(1, 72u) };
+        const uint32_t inputFloor[2]    = { pctLvl(0, 78u), pctLvl(1, 65u) };
+        const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
         const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
+        const uint32_t wakeCapLvl[2]    = { pctLvl(0, 74u), pctLvl(1, 62u) }; // 5 s post-wake efficiency cap (~2.7 GHz)
         const uint32_t lpmCapLvl[2]     = { pctLvl(0, 62u), pctLvl(1, 52u) }; // ~2.2 GHz on both clusters under Low Power Mode
         bool throttled[2] = { false, false };
         uint32_t downHold[2] = { 0, 0 };
@@ -442,6 +445,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
         };
 
         uint64_t lastTsensNs = 0;
+        uint64_t lastThermalUpNs = 0;
         uint64_t lastLogNs = 0;
         // 25 s boot boost for fast launchd/WindowServer bring-up before entering cool dynamic DVFS.
         __atomic_store_n(&gBootBoostUntilNs, nowNs() + 25000000000ULL, __ATOMIC_RELEASE);
@@ -470,26 +474,31 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     thread_block(THREAD_CONTINUE_NULL);
                 }
                 __atomic_store_n(&gCpuSleepParked, 0u, __ATOMIC_RELEASE);
+                lastTsensNs = 0;
                 continue;
             }
             const uint64_t now0 = nowNs();
+            const bool wakeFresh = (__atomic_exchange_n(&gWakeFreshSample, 0u, __ATOMIC_ACQ_REL) != 0u);
             const bool anyBoost0 =
                 (now0 < __atomic_load_n(&gBootBoostUntilNs, __ATOMIC_ACQUIRE)) ||
                 (now0 < __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE)) ||
                 (now0 < __atomic_load_n(&gGpuLightUntilNs, __ATOMIC_ACQUIRE)) ||
                 (now0 < __atomic_load_n(&gGpuHeavyUntilNs, __ATOMIC_ACQUIRE));
-            const bool atIdle = !anyBoost0 &&
+            const bool atIdle = !wakeFresh && !anyBoost0 &&
                                 (domCur[0] <= idleLvl[0]) && (domCur[1] <= idleLvl[1]) &&
                                 (lastUtil[0] < 10u) && (lastUtil[1] < 10u);
-            uint64_t deadline = 0;
-            clock_interval_to_deadline(atIdle ? 150 : 25, NSEC_PER_MSEC, &deadline);
-            (void)assert_wait_deadline(event_t(&gBoostWait), THREAD_UNINT, deadline);
-            thread_block(THREAD_CONTINUE_NULL);
+            if (!wakeFresh) {
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(atIdle ? 150 : 25, NSEC_PER_MSEC, &deadline);
+                (void)assert_wait_deadline(event_t(&gBoostWait), THREAD_UNINT, deadline);
+                thread_block(THREAD_CONTINUE_NULL);
+            }
             const uint64_t tNs = nowNs();
             const bool bootBoost  = (tNs < __atomic_load_n(&gBootBoostUntilNs, __ATOMIC_ACQUIRE));
             const bool inputBoost = (tNs < __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE));
             const bool gpuLight   = (tNs < __atomic_load_n(&gGpuLightUntilNs, __ATOMIC_ACQUIRE));
             const bool gpuHeavy   = (tNs < __atomic_load_n(&gGpuHeavyUntilNs, __ATOMIC_ACQUIRE));
+            const bool wakeQuiet  = (tNs < __atomic_load_n(&gWakeCapUntilNs, __ATOMIC_ACQUIRE));
 
             uint32_t util[2] = { 0u, 0u };
             const bool utilOk = sampleClusterUtil(util);
@@ -500,9 +509,12 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 __atomic_store_n(&gCpuLiveUtilPct[1], util[1], __ATOMIC_RELEASE);
             }
 
-            // Check TSENS + battery thermal guard every 500 ms (cool tablet envelope; prevent overheating)
-            if ((tNs - lastTsensNs) >= 500000000ULL) {
+            // Check TSENS + battery thermal guard every 200 ms for fast down-throttle;
+            // keep climb-back-up paced at 500 ms to avoid oscillation.
+            if (lastTsensNs == 0 || (tNs - lastTsensNs) >= 200000000ULL) {
                 lastTsensNs = tNs;
+                const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 500000000ULL);
+                if (allowClimb) lastThermalUpNs = tNs;
                 int32_t temp[2] = { readDomainTempDeci(0), readDomainTempDeci(1) };
                 const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : 250;
                 if (temp[0] > -1000) __atomic_store_n(&gCpuLiveTempDeci[0], temp[0], __ATOMIC_RELEASE);
@@ -516,26 +528,26 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     if (!domTarget[d] || temp[d] <= -1000) continue;
                     uint32_t cap = thermalCap[d];
                     const uint32_t severeFloor = severeFloorLvl[d];
-                    if (temp[d] >= 960 || battT >= 445) { // >= 96.0 C die or >= 44.5 C battery: emergency cool-down cap
+                    if (temp[d] >= 960 || battT >= 445) { // >= 96.0 C die or >= 44.5 C battery: instant emergency clamp
                         const uint32_t emergMin = (d == 0u) ? 12u : 10u;
                         if (cap > emergMin) {
-                            cap = (cap > emergMin + 2u) ? (cap - 2u) : emergMin;
+                            cap = emergMin;
                         }
                     } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 90 C die or >= 42.5 C battery
                         if (cap > severeFloor) {
-                            cap = (cap > severeFloor + 2u) ? (cap - 2u) : severeFloor;
-                        } else if (cap < severeFloor) {
+                            cap = (cap > severeFloor + 4u) ? (cap - 4u) : severeFloor;
+                        } else if (allowClimb && cap < severeFloor) {
                             cap = cap + 1u;
                         }
                     } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 84 C die or >= 40.5 C battery
                         if (cap > floorLvl[d]) {
-                            cap = cap - 1u;
-                        } else if (cap < floorLvl[d]) {
+                            cap = (cap > floorLvl[d] + 2u) ? (cap - 2u) : floorLvl[d];
+                        } else if (allowClimb && cap < floorLvl[d]) {
                             cap = cap + 1u;
                         }
-                    } else if (temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 79 C & cool battery
+                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 79 C & cool battery
                         cap = (cap + 1u <= domTarget[d]) ? (cap + 1u) : domTarget[d];
-                    } else if (cap < floorLvl[d] && battT < 425) {
+                    } else if (allowClimb && cap < floorLvl[d] && battT < 425) {
                         cap = cap + 1u;
                     }
                     if (cap != thermalCap[d]) {
@@ -579,6 +591,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 if (!domTarget[d]) continue;
                 uint32_t effCap = thermalCap[d];
                 if (lpmActive && lpmCapLvl[d] < effCap) effCap = lpmCapLvl[d];
+                if (wakeQuiet && !bootBoost && !gpuHeavy && wakeCapLvl[d] < effCap) effCap = wakeCapLvl[d];
                 uint32_t floor = idleLvl[d];
                 if (bootBoost) {
                     floor = effCap;
@@ -592,7 +605,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 uint32_t want = floor;
                 const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
-                    if (curUtil >= 55u) {
+                    const uint32_t maxBoostThresh = (d == 1u) ? 70u : 55u;
+                    if (curUtil >= maxBoostThresh) {
                         want = effCap;
                         downHold[d] = 0u;
                     } else if (curUtil >= 12u) {
@@ -623,7 +637,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     } else {
                         downHold[d] = 0u;
                         const uint32_t diff = domCur[d] - want;
-                        uint32_t step = trulyIdle ? (diff > 4u ? 4u : diff) : (diff > 4u ? 2u : 1u);
+                        uint32_t step = trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
                         want = (domCur[d] > want + step) ? (domCur[d] - step) : want;
                     }
                 } else {
@@ -673,6 +687,8 @@ extern "C" void iceland_cpufreq_sleep(bool entering) {
         __atomic_store_n(&gInputBoostUntilNs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gGpuLightUntilNs, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&gGpuHeavyUntilNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWakeCapUntilNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWakeFreshSample, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gCpuSleepParked, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gCpuSleepLocked, 1u, __ATOMIC_RELEASE);
         thread_wakeup(event_t(&gBoostWait));
@@ -684,9 +700,15 @@ extern "C" void iceland_cpufreq_sleep(bool entering) {
                           __atomic_load_n(&gCpuLiveMHz[1], __ATOMIC_ACQUIRE),
                           __atomic_load_n(&gCpuSleepParked, __ATOMIC_ACQUIRE));
     } else {
+        // Do not fire a blind 3.0/3.5 GHz + GPU L15 boost on wake; let real load/touch drive DVFS
+        // under a 5 s post-wake efficiency cap so background wake bursts stay cool.
+        __atomic_store_n(&gInputBoostUntilNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGpuLightUntilNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gGpuHeavyUntilNs, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWakeCapUntilNs, nowNs() + 5000000000ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWakeFreshSample, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gCpuSleepLocked, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gCpuSleepParked, 0u, __ATOMIC_RELEASE);
-        iceland_input_boost(350u);
         thread_wakeup(event_t(&gBoostWait));
     }
 }
