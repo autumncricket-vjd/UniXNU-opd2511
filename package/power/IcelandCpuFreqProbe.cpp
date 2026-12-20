@@ -81,9 +81,10 @@ constexpr uint32_t kFcDbSet       = 0xfu;
 // SM8850P CPU TSENS TM blocks: tsens1 (0x0c22a000, 12 sensors -> dom0), tsens3 (0x0c22c000, 4 sensors -> dom1)
 constexpr uint64_t kTsensBase[2]  = { 0x0c22a000ULL, 0x0c22c000ULL };
 constexpr uint32_t kTsensCount[2] = { 12u, 4u };
-constexpr int32_t  kHotDeci       = 840;   // 84.0 C: gentle step-down to sustained tablet floor
-constexpr int32_t  kCoolDeci      = 790;   // 79.0 C: climb back +1 level per 500 ms
-constexpr int32_t  kTooHotDeci    = 900;   // 90.0 C: faster step-down to cool-down floor
+constexpr int32_t  kHotDeci       = 800;   // 80.0 C: gentle step-down to sustained tablet floor
+constexpr int32_t  kCoolDeci      = 720;   // 72.0 C: climb back +1 level per 1000 ms
+constexpr int32_t  kTooHotDeci    = 860;   // 86.0 C: faster step-down to cool-down floor + 10 s hold
+constexpr int32_t  kEmergDeci     = 920;   // 92.0 C: instant emergency clamp to emergMin
 
 // Standard ARM SCMI shared memory layout (DEN0056)
 struct ScmiShmem {
@@ -370,10 +371,12 @@ void cpufreqWorker(void *arg, wait_result_t) {
         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
         const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
         const uint32_t wakeCapLvl[2]    = { pctLvl(0, 74u), pctLvl(1, 62u) }; // 5 s post-wake efficiency cap (~2.7 GHz)
+        const uint32_t bootCapLvl[2]    = { pctLvl(0, 82u), pctLvl(1, 74u) }; // fast yet cool boot (~2.96 / 3.21 GHz)
         const uint32_t lpmCapLvl[2]     = { pctLvl(0, 62u), pctLvl(1, 52u) }; // ~2.2 GHz on both clusters under Low Power Mode
         bool throttled[2] = { false, false };
         uint32_t downHold[2] = { 0, 0 };
         uint32_t lastUtil[2] = { 0, 0 };
+        uint64_t hotHoldUntilNs[2] = { 0, 0 };
 
         // Per-core CPU tick tracking (CPU 0..5 -> dom0, CPU 6..7 -> dom1).
         // XNU processor_cpu_load_info ticks at 100 Hz (10 ms/tick); wait until at least 8 ticks
@@ -510,10 +513,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
 
             // Check TSENS + battery thermal guard every 200 ms for fast down-throttle;
-            // keep climb-back-up paced at 500 ms to avoid oscillation.
+            // keep climb-back-up paced at 1000 ms with a 10 s hold after >= 86 C to avoid sawtooth spikes.
             if (lastTsensNs == 0 || (tNs - lastTsensNs) >= 200000000ULL) {
                 lastTsensNs = tNs;
-                const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 500000000ULL);
+                const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 1000000000ULL);
                 if (allowClimb) lastThermalUpNs = tNs;
                 int32_t temp[2] = { readDomainTempDeci(0), readDomainTempDeci(1) };
                 const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : 250;
@@ -528,25 +531,31 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     if (!domTarget[d] || temp[d] <= -1000) continue;
                     uint32_t cap = thermalCap[d];
                     const uint32_t severeFloor = severeFloorLvl[d];
-                    if (temp[d] >= 960 || battT >= 445) { // >= 96.0 C die or >= 44.5 C battery: instant emergency clamp
+                    const bool holdActive = (tNs < hotHoldUntilNs[d]);
+                    if (temp[d] >= kEmergDeci || battT >= 445) { // >= 92.0 C die or >= 44.5 C battery: instant emergency clamp
                         const uint32_t emergMin = (d == 0u) ? 12u : 10u;
+                        hotHoldUntilNs[d] = tNs + 10000000000ULL;
                         if (cap > emergMin) {
                             cap = emergMin;
                         }
-                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 90 C die or >= 42.5 C battery
+                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 86 C die or >= 42.5 C battery
+                        hotHoldUntilNs[d] = tNs + 10000000000ULL;
                         if (cap > severeFloor) {
                             cap = (cap > severeFloor + 4u) ? (cap - 4u) : severeFloor;
                         } else if (allowClimb && cap < severeFloor) {
                             cap = cap + 1u;
                         }
-                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 84 C die or >= 40.5 C battery
+                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 80 C die or >= 40.5 C battery
                         if (cap > floorLvl[d]) {
                             cap = (cap > floorLvl[d] + 2u) ? (cap - 2u) : floorLvl[d];
                         } else if (allowClimb && cap < floorLvl[d]) {
                             cap = cap + 1u;
                         }
-                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 79 C & cool battery
-                        cap = (cap + 1u <= domTarget[d]) ? (cap + 1u) : domTarget[d];
+                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 72 C & cool battery
+                        const uint32_t maxRecov = holdActive ? floorLvl[d] : domTarget[d];
+                        if (cap < maxRecov) {
+                            cap = (cap + 1u <= maxRecov) ? (cap + 1u) : maxRecov;
+                        }
                     } else if (allowClimb && cap < floorLvl[d] && battT < 425) {
                         cap = cap + 1u;
                     }
@@ -563,7 +572,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
                 if (&iceland_thermal_update_iopm != nullptr) {
                     uint32_t warn = 0u;
-                    if (maxT >= 960 || battT >= 445) warn = 10u;
+                    if (maxT >= kEmergDeci || battT >= 445) warn = 10u;
                     else if (maxT >= kTooHotDeci || battT >= 425) warn = 5u;
                     uint32_t minPct = 100u;
                     for (unsigned d = 0; d < scanDomains; ++d) {
@@ -592,6 +601,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 uint32_t effCap = thermalCap[d];
                 if (lpmActive && lpmCapLvl[d] < effCap) effCap = lpmCapLvl[d];
                 if (wakeQuiet && !bootBoost && !gpuHeavy && wakeCapLvl[d] < effCap) effCap = wakeCapLvl[d];
+                if (bootBoost && bootCapLvl[d] < effCap) effCap = bootCapLvl[d];
                 uint32_t floor = idleLvl[d];
                 if (bootBoost) {
                     floor = effCap;
