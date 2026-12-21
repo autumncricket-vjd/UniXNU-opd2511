@@ -41,10 +41,37 @@ constexpr uint64_t kMdssSize   = 0x001c9000ULL;
 constexpr uint32_t kCtl0Flush  = 0x20018u;
 constexpr uint32_t kFlushBits  = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 18) | (1u << 17); // VIG0..3, CTL
 constexpr uint32_t kRecAddr    = 0x4cu;
+constexpr uint32_t kRecMetaAddr = 0x54u;
 constexpr uint32_t kRecStride  = 0x5cu;
+constexpr uint32_t kRecStride1 = 0x60u;
+constexpr uint32_t kRecFmt     = 0x00u;
+constexpr uint32_t kRecUnpack  = 0x04u;
+constexpr uint32_t kRecOpMode  = 0x08u;
+constexpr uint32_t kRecCdp     = 0x78u;
+constexpr uint32_t kRecUbwcCtl = 0x90u;
+constexpr uint32_t kRecUbwcErr = 0xd0u;
 constexpr uint32_t kRecSize    = 0x14u;
 constexpr uint32_t kRecXy      = 0x18u;
 constexpr uint32_t kRec0[4]    = { 0x2d000u, 0x36000u, 0x3f000u, 0x48000u };
+
+// DPU 13.0 MDSS global UBWC control registers (verified from OPD2513 msm_drm.ko sde_hw_reset_ubwc).
+constexpr uint32_t kMdssUbwcVer    = 0x058u;
+constexpr uint32_t kMdssUbwcStatic = 0x144u;
+constexpr uint32_t kMdssUbwcCtrl2  = 0x150u;
+constexpr uint32_t kMdssUbwcPred   = 0x154u;
+
+// 3392x2400 BGRA8 / XB24 UBWC layout (identical in sde_format_get_plane_sizes & ubwc_a740.cpp).
+constexpr uint32_t kUbwcPixelPitch = 13568u;
+constexpr uint32_t kUbwcFlagPitch  = 256u;
+constexpr uint32_t kUbwcYstride0   = kUbwcPixelPitch | (kUbwcFlagPitch << 16); // 0x01003500
+constexpr uint32_t kUbwcMetaBytes  = 0x26000u;   // align(256 * align(2400/4, 16), 4096) = 155,648 B
+constexpr uint32_t kUbwcPixelBytes = 32563200u;  // 13568 * 2400 = 31.055 MiB
+constexpr uint32_t kUbwcTotalBytes = kUbwcMetaBytes + kUbwcPixelBytes; // 32,718,848 B (7988 pages <= 32 MiB slot)
+constexpr uint32_t kUbwcFmtXb24    = 0x800237ffu; // SDE_FETCH_UBWC | XB24 (alpha disabled)
+constexpr uint32_t kUbwcUnpackAb24 = 0x03010002u; // msm_drm.ko AB24/XB24 unpack
+constexpr uint32_t kUbwcUnpackAr24 = 0x03020001u; // GOP linear AR24 (BGRA) unpack
+constexpr uint32_t kUbwcCtrlRgb32  = 0xc0000000u; // REC0+0x90 for UBWC >= 5.0 flag=0x4
+constexpr uint8_t  kUbwcUncompByte = 0x1fu;       // Verified A840 uncompressed sentinel
 
 constexpr uint64_t kSmmuPa     = 0x15000000ULL;
 constexpr uint32_t kDisplaySid = 0x800u;
@@ -140,6 +167,180 @@ void bankBack() {
     wr(gDpu.cb.va, 0x38u, gDpu.found[4]);
     wr(gDpu.cb.va, 0x3cu, gDpu.found[5]);
     if (gDpu.va64) wr(gDpu.cb.va, 0x10u, gDpu.found[0]);
+}
+void ubwcLogSnapshot(const char *tag) {
+    const uintptr_t m = gDpu.mdss.va;
+    const uint32_t r0 = kRec0[0];
+    iceland_power_log("iu[%s]: v=%x s=%x c2=%x p=%x c0=%x/%x/%x/%x\n",
+                      tag, rd(m, kMdssUbwcVer), rd(m, kMdssUbwcStatic),
+                      rd(m, kMdssUbwcCtrl2), rd(m, kMdssUbwcPred),
+                      rd(m, 0x200f4u), rd(m, 0x200fcu), rd(m, 0x2012cu), rd(m, 0x20130u));
+    iceland_power_log("iu[%s]: v0 f=%x u=%x o=%x s0=%x s1=%x c=%x uc=%x ue=%x\n",
+                      tag, rd(m, r0 + kRecFmt), rd(m, r0 + kRecUnpack), rd(m, r0 + kRecOpMode),
+                      rd(m, r0 + kRecStride), rd(m, r0 + kRecStride1), rd(m, r0 + kRecCdp),
+                      rd(m, r0 + kRecUbwcCtl), rd(m, r0 + kRecUbwcErr));
+}
+
+void ubwcClearSlot(unsigned slot) {
+    if (slot >= kSlots) return;
+    uint64_t *l3 = ptTable(3u + slot * (kSlotBytes >> 21));
+    for (unsigned i = 0; i < kSlotBytes / 0x1000u; ++i) l3[i] = 0ULL;
+    cleanRange(reinterpret_cast<uintptr_t>(l3), (kSlotBytes / 0x1000u) * 8u);
+    tlbAll();
+}
+
+void ubwcStaticSelfTest(uint32_t mode) {
+    // mode 1: XB24 UBWC with msm_drm.ko AB24 unpack (0x03010002)
+    // mode 2: XB24 UBWC with linear AR24/BGRA unpack (0x03020001)
+    if (!gDpu.live || (mode != 1u && mode != 2u)) return;
+    static_assert(kUbwcTotalBytes <= kSlotBytes, "UBWC BGRA8 3392x2400 must fit 32 MiB slot");
+    static_assert((kUbwcMetaBytes & 0xfffu) == 0u && (kUbwcTotalBytes & 0xfffu) == 0u,
+                  "UBWC planes must be 4 KiB aligned");
+
+    constexpr unsigned kTestSlot = kSlots - 1u;
+    constexpr uint32_t kNumPages = kUbwcTotalBytes / 0x1000u;
+    constexpr uint32_t kTilesX = 3392u / 64u;   // 53 macrotiles wide (64x16 px = 4096 B each)
+    constexpr uint32_t kTilesY = 2400u / 16u;   // 150 macrotiles tall (53 * 150 * 4096 == kUbwcPixelBytes)
+
+    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions(
+        kernel_task, kIODirectionInOut, kUbwcTotalBytes, 0x1000u);
+    uint64_t *pages = static_cast<uint64_t *>(IOMalloc(kNumPages * sizeof(uint64_t)));
+    if (!buf || !pages || buf->prepare() != kIOReturnSuccess) {
+        iceland_power_log("iu: err alloc %u\n", mode);
+        if (buf) buf->release();
+        if (pages) IOFree(pages, kNumPages * sizeof(uint64_t));
+        return;
+    }
+
+    uint8_t *base = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
+    if (!base) {
+        iceland_power_log("iu: err va\n");
+        buf->complete();
+        buf->release();
+        IOFree(pages, kNumPages * sizeof(uint64_t));
+        return;
+    }
+
+    // Fill metadata plane with verified A840 uncompressed sentinel (0x1F).
+    memset(base, kUbwcUncompByte, kUbwcMetaBytes);
+
+    // Fill each 64x16 macrotile (4096 B) with a solid quadrant color so the pattern is
+    // invariant to intra-macrotile swizzle/HBB permutation:
+    //   TL: Red, TR: Green, BL: Blue, BR: White
+    const bool bgraOrder = (mode == 2u);
+    const uint32_t cTL = bgraOrder ? 0xffff0000u : 0xff0000ffu;
+    const uint32_t cTR = 0xff00ff00u;
+    const uint32_t cBL = bgraOrder ? 0xff0000ffu : 0xffff0000u;
+    const uint32_t cBR = 0xffffffffu;
+    uint32_t *pix = reinterpret_cast<uint32_t *>(base + kUbwcMetaBytes);
+    for (uint32_t ty = 0; ty < kTilesY; ++ty) {
+        for (uint32_t tx = 0; tx < kTilesX; ++tx) {
+            const uint32_t c = (ty < kTilesY / 2u)
+                                   ? ((tx < kTilesX / 2u) ? cTL : cTR)
+                                   : ((tx < kTilesX / 2u) ? cBL : cBR);
+            uint32_t *tile = pix + ((size_t)ty * kTilesX + tx) * 1024u;
+            for (uint32_t k = 0; k < 1024u; ++k) tile[k] = c;
+        }
+    }
+    cleanRange(reinterpret_cast<uintptr_t>(base), kUbwcTotalBytes);
+
+    uint32_t n = 0;
+    for (uint32_t off = 0; off < kUbwcTotalBytes && n < kNumPages; off += 0x1000u) {
+        IOByteCount segLen = 0;
+        const uint64_t pa = buf->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 0xfffULL)) break;
+        pages[n++] = pa;
+    }
+    if (n != kNumPages) {
+        iceland_power_log("iu: err pg %u/%u\n", n, kNumPages);
+        buf->complete();
+        buf->release();
+        IOFree(pages, kNumPages * sizeof(uint64_t));
+        return;
+    }
+
+    const uint32_t iova = iceland_dpu_map(kTestSlot, pages, kNumPages);
+    IOFree(pages, kNumPages * sizeof(uint64_t));
+    if (!iova) {
+        iceland_power_log("iu: err map\n");
+        buf->complete();
+        buf->release();
+        return;
+    }
+
+    struct SavedPipe {
+        uint32_t fmt, unpack, op, addr, meta, str0, str1, uctl;
+    } saved[4] = {};
+    const uintptr_t m = gDpu.mdss.va;
+    for (unsigned p = 0; p < 4u; ++p) {
+        const uint32_t r = kRec0[p];
+        saved[p].fmt    = rd(m, r + kRecFmt);
+        saved[p].unpack = rd(m, r + kRecUnpack);
+        saved[p].op     = rd(m, r + kRecOpMode);
+        saved[p].addr   = rd(m, r + kRecAddr);
+        saved[p].meta   = rd(m, r + kRecMetaAddr);
+        saved[p].str0   = rd(m, r + kRecStride);
+        saved[p].str1   = rd(m, r + kRecStride1);
+        saved[p].uctl   = rd(m, r + kRecUbwcCtl);
+    }
+
+    const uint32_t unpack = bgraOrder ? kUbwcUnpackAr24 : kUbwcUnpackAb24;
+    const uint32_t f0 = rd(m, 0x18f0acu);
+    for (unsigned p = 0; p < 4u; ++p) {
+        const uint32_t r = kRec0[p];
+        wr(m, r + kRecUbwcErr,  0x80000000u);
+        wr(m, r + kRecFmt,      kUbwcFmtXb24);
+        wr(m, r + kRecUnpack,   unpack);
+        wr(m, r + kRecOpMode,   saved[p].op | 1u);
+        wr(m, r + kRecUbwcCtl,  kUbwcCtrlRgb32);
+        wr(m, r + kRecStride,   kUbwcYstride0);
+        wr(m, r + kRecStride1,  0u);
+        wr(m, r + kRecMetaAddr, iova);
+        wr(m, r + kRecAddr,     iova + kUbwcMetaBytes);
+    }
+    wr(m, kCtl0Flush, gDpu.flushMask);
+    uint32_t ms = 0;
+    for (; ms < 100u && (rd(m, kCtl0Flush) & gDpu.flushMask); ++ms) IOSleep(1);
+
+    iceland_power_log("iu: on m=%u a=%x u=%x fl=%x %ums\n",
+                      mode, iova, unpack, rd(m, kCtl0Flush), ms);
+
+    bool faulted = false;
+    for (int i = 0; i < 16; ++i) {
+        IOSleep(250);
+        if (iceland_dpu_faulted()) {
+            faulted = true;
+            break;
+        }
+    }
+
+    const uint32_t f1 = rd(m, 0x18f0acu);
+    iceland_power_log("iu: %s m=%u f=%u->%u ue=%x/%x/%x/%x fsr=%x\n",
+                      faulted ? "FLT" : "OK", mode, f0, f1,
+                      rd(m, kRec0[0] + kRecUbwcErr), rd(m, kRec0[1] + kRecUbwcErr),
+                      rd(m, kRec0[2] + kRecUbwcErr), rd(m, kRec0[3] + kRecUbwcErr),
+                      rd(gDpu.cb.va, 0x58u));
+
+    // Always restore exact GOP linear pipe registers (even after fault).
+    for (unsigned p = 0; p < 4u; ++p) {
+        const uint32_t r = kRec0[p];
+        wr(m, r + kRecUbwcErr,  0x80000000u);
+        wr(m, r + kRecFmt,      saved[p].fmt);
+        wr(m, r + kRecUnpack,   saved[p].unpack);
+        wr(m, r + kRecOpMode,   saved[p].op);
+        wr(m, r + kRecUbwcCtl,  saved[p].uctl);
+        wr(m, r + kRecStride,   saved[p].str0);
+        wr(m, r + kRecStride1,  saved[p].str1);
+        wr(m, r + kRecMetaAddr, saved[p].meta);
+        wr(m, r + kRecAddr,     saved[p].addr);
+    }
+    wr(m, kCtl0Flush, gDpu.flushMask);
+    for (int i = 0; i < 100 && (rd(m, kCtl0Flush) & gDpu.flushMask); ++i) IOSleep(1);
+    if (!faulted) ubwcClearSlot(kTestSlot);
+    iceland_power_log("iu: rst fl=%x\n", rd(m, kCtl0Flush));
+
+    buf->complete();
+    buf->release();
 }
 }  // namespace
 
@@ -307,7 +508,12 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
 
     iceland_power_log("icedpu: ACTIVE zero-copy DPU 13.0 direct scanout bank=%u (SMR=%u, %u x 32MiB @ 0x%x, frames %u->%u/100ms)\n",
                       gDpu.bank, smrN, kSlots, kSlotBase, frame0, frame1);
-    return true;
+    ubwcLogSnapshot("boot");
+    uint32_t ubwcMode = 0;
+    if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof ubwcMode) && ubwcMode != 0u) {
+        ubwcStaticSelfTest(ubwcMode);
+    }
+    return gDpu.live;
 }
 
 extern "C" uint32_t iceland_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
