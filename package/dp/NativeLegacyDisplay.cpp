@@ -336,6 +336,10 @@ extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa,uint32_t width,uint32_t height,uint32_t stride) __attribute__((weak_import));
 extern "C" uint32_t iceland_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));
 extern "C" bool iceland_dpu_flip(uint32_t iova) __attribute__((weak_import));
+extern "C" bool iceland_dpu_flip_ubwc(uint32_t iova) __attribute__((weak_import));
+extern "C" bool iceland_dpu_ubwc_ws_on(void) __attribute__((weak_import));
+extern "C" uint32_t iceland_dpu_ubwc_gen(uint64_t pa0,uint64_t paLast) __attribute__((weak_import));
+extern "C" uint32_t iceland_dpu_ubwc_map(unsigned slot,uint64_t pa0,uint64_t paLast,uint32_t *outGen,uint64_t *outPa) __attribute__((weak_import));
 extern "C" bool iceland_dpu_flushed(void) __attribute__((weak_import));
 extern "C" bool iceland_dpu_faulted(void) __attribute__((weak_import));
 extern "C" uint32_t iceland_dpu_panel_iova(void) __attribute__((weak_import));
@@ -675,7 +679,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
+    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical,linPa0,linPaLast;bool isUbwc;uint32_t ubwcGen;};
     static constexpr unsigned kDirectSlots=4;
     DirectSlot directSlots[kDirectSlots]={};
     IOMemoryMap *mdpMap=nullptr;
@@ -972,9 +976,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.source->release();
         args.bootMap->release();
     }
-    void flip(uint32_t iova,uint32_t stride) {
+    void flip(uint32_t iova,uint32_t stride,bool isUbwc=false) {
         shownStride=stride;
         if(icelandDpu) {
+            if(isUbwc && &iceland_dpu_flip_ubwc) {
+                if(!iceland_dpu_flip_ubwc(iova)) {
+                    if(iceland_dpu_faulted()){directOn=false;directBoot=true;shownSlot=-1;}
+                    else{iceland_dpu_flip(iceland_dpu_panel_iova());directBoot=true;shownSlot=-1;}
+                }
+                return;
+            }
             if(!iceland_dpu_flip(iova)){directOn=false;directBoot=true;shownSlot=-1;}
             return;
         }
@@ -987,8 +998,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
         ++directClock;
         int pick=-1;
-        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}
-        for(unsigned k=0;k<kDirectSlots;++k) {
+        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){
+            if(icelandDpu && &iceland_dpu_ubwc_gen) {
+                const uint32_t curGen=iceland_dpu_ubwc_gen(directSlots[k].linPa0,directSlots[k].linPaLast);
+                if(curGen!=directSlots[k].ubwcGen && int(k)!=shownSlot && int(k)!=pendingSlot && int(k)!=stagedSlot && !snapshotPin.isPinnedSlot(int(k))) {
+                    pick=int(k);break;
+                }
+            }
+            directSlots[k].used=directClock;return int(k);
+        }
+        for(unsigned k=0;pick<0 && k<kDirectSlots;++k) {
             if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
             if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
         }
@@ -1007,13 +1026,19 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[count++]=pa+at;
             offset+=length;
         }
-        const uint32_t iova=ok?(icelandDpu?iceland_dpu_map(unsigned(pick),directPages,count):native_ufs_dpu_map(unsigned(pick),directPages,count)):0;
+        const uint64_t linPa0=count?directPages[0]:0;
+        const uint64_t linPaMid=count?directPages[count/2]:0;
+        const uint64_t linPaLast=count?directPages[count-1]:0;
+        uint64_t fencePa[3]={linPa0,linPaMid,linPaLast};
+        bool isUbwc=false;uint32_t ubwcGen=0,iova=0;
+        if(ok && icelandDpu && &iceland_dpu_ubwc_map && &iceland_dpu_ubwc_ws_on && iceland_dpu_ubwc_ws_on() && count) {
+            iova=iceland_dpu_ubwc_map(unsigned(pick),linPa0,linPaLast,&ubwcGen,fencePa);
+            if(iova)isUbwc=true;
+        }
+        if(!iova)iova=ok?(icelandDpu?iceland_dpu_map(unsigned(pick),directPages,count):native_ufs_dpu_map(unsigned(pick),directPages,count)):0;
         if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
         surface->retain();memory->retain();
-        const uint64_t firstPa=count?directPages[0]:0;
-        const uint64_t midPa=count?directPages[count/2]:0;
-        const uint64_t lastPa=count?directPages[count-1]:0;
-        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
+        slot={surface,memory,iova,directClock,fencePa[0],fencePa[1],fencePa[2],linPa0,linPaLast,isUbwc,ubwcGen};
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
     }
@@ -1192,7 +1217,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         pendingE1=stagedE1;
         clearStaged();
         native_legacy_swap_stage(1);
-        flip(directSlots[slot].iova,stride);directBoot=false;
+        flip(directSlots[slot].iova,stride,directSlots[slot].isUbwc);directBoot=false;
         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
         if(phase1) {
             Phase1Write update;
@@ -1213,7 +1238,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(!stagedRequest || stagedSlot<0 || stagedReady)return;
         if(!gpuWrote(stagedRequest,&directSlots[stagedSlot],&stagedE1))return;
         stagedFenceWaitUs=lastFenceWaitUs;
-        if(phase1) {
+        if(phase1 && !directSlots[stagedSlot].isUbwc) {
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
             bool obs5Valid=false,readErr=false;
             sampleSurfaceDigest(directSlots[stagedSlot].memory,stagedStride,width,height,
@@ -1905,7 +1930,7 @@ public:
             const int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
-                if(phase1) {
+                if(phase1 && !directSlots[slot].isUbwc) {
                     bool obs5Valid=false, readErr=false;
                     sampleSurfaceDigest(directSlots[slot].memory, sourceStride, width, height,
                                         &pendingContentHash, &pendingObs5FrameId, &obs5Valid, &readErr);
@@ -1915,7 +1940,7 @@ public:
                 }
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
-                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                flip(directSlots[slot].iova,uint32_t(sourceStride),directSlots[slot].isUbwc);directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(phase1) {
                     Phase1Write update;

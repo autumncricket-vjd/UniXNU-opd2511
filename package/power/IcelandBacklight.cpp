@@ -46,6 +46,10 @@ extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import))
 int iceland_dpu_ubwc_live_test(uint64_t user_va, uint32_t size, uint32_t static_val,
                                uint32_t unpack_val, uint32_t hold_ms, char *out, uint32_t out_sz)
     __attribute__((weak_import));
+int iceland_dpu_ubwc_reg(uint64_t lin_va, uint32_t lin_sz, uint64_t comp_va, uint32_t comp_sz)
+    __attribute__((weak_import));
+void iceland_dpu_ubwc_set_op(uint32_t op) __attribute__((weak_import));
+void iceland_dpu_ubwc_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklight.cpp");
 void iceland_backlight_probe(void);
@@ -522,6 +526,32 @@ public:
                 res, sizeof(res));
             setProperty("dpu-ubwc-res", res[0] ? res : (rc == 0 ? "OK" : "ERR"));
             return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        if (OSDictionary *ur = OSDynamicCast(OSDictionary, dict->getObject("dpu-ubwc-reg"))) {
+            if (!iceland_dpu_ubwc_reg) return kIOReturnUnsupported;
+            OSNumber *nLv = OSDynamicCast(OSNumber, ur->getObject("lv"));
+            OSNumber *nLs = OSDynamicCast(OSNumber, ur->getObject("ls"));
+            OSNumber *nCv = OSDynamicCast(OSNumber, ur->getObject("cv"));
+            OSNumber *nCs = OSDynamicCast(OSNumber, ur->getObject("cs"));
+            int rc = iceland_dpu_ubwc_reg(
+                nLv ? nLv->unsigned64BitValue() : 0ULL,
+                nLs ? nLs->unsigned32BitValue() : 0u,
+                nCv ? nCv->unsigned64BitValue() : 0ULL,
+                nCs ? nCs->unsigned32BitValue() : 0u);
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
+        if (dict->getObject("dpu-ubwc-stat")) {
+            char res[128] = {};
+            if (iceland_dpu_ubwc_stat) iceland_dpu_ubwc_stat(res, sizeof(res));
+            setProperty("dpu-ubwc-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (OSNumber *nOp = OSDynamicCast(OSNumber, dict->getObject("dpu-ubwc-op"))) {
+            if (iceland_dpu_ubwc_set_op) iceland_dpu_ubwc_set_op(nOp->unsigned32BitValue());
+            char res[128] = {};
+            if (iceland_dpu_ubwc_stat) iceland_dpu_ubwc_stat(res, sizeof(res));
+            setProperty("dpu-ubwc-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
         }
         uint32_t goal = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         uint32_t ms = 0;

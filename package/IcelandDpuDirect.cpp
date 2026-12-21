@@ -72,9 +72,22 @@ constexpr uint32_t kUbwcUnpackAb24 = 0x03010002u; // msm_drm.ko AB24/XB24 unpack
 constexpr uint32_t kUbwcUnpackAr24 = 0x03020001u; // GOP linear AR24 (BGRA) unpack
 constexpr uint32_t kUbwcCtrlRgb32  = 0xc0000000u; // REC0+0x90 for UBWC >= 5.0 flag=0x4
 constexpr uint32_t kUbwcStaticHbb16 = 0x106bu;     // OPD2513 DT: hbb=3(16)|static=1|swz=6|mt=1
-constexpr uint8_t  kUbwcUncompByte = 0x1fu;       // Verified A840 uncompressed sentinel
+constexpr uint8_t  kUbwcUncompByte  = 0x1fu;       // Verified A840 uncompressed sentinel
+constexpr uint32_t kUbwcCompsMax    = 8u;
+constexpr uint32_t kUbwcPages       = kUbwcTotalBytes / 0x1000u; // 7988
 
 volatile uint32_t gUbwcTestBusy = 0;
+
+struct UbwcComp {
+    uint64_t linPa0, linPaLast;
+    IOMemoryDescriptor *md;
+    uint64_t *pages;
+    uint32_t count;
+    uint32_t gen;
+};
+IOLock *gUbwcLock = nullptr;
+UbwcComp gUbwcComps[kUbwcCompsMax] = {};
+uint32_t gUbwcNextGen = 1u;
 
 constexpr uint64_t kSmmuPa     = 0x15000000ULL;
 constexpr uint32_t kDisplaySid = 0x800u;
@@ -133,6 +146,12 @@ struct DpuState {
     uint32_t bank = 0, panel = 0, stride = 0, height = 0, flushMask = kFlushBits;
     uint32_t panelL3 = 0, dpL3 = 0, faults = 0;
     bool live = false, va64 = false, tried = false;
+    bool ubwcWs = false, ubwcActive = false, ubwcErr = false;
+    uint32_t ubwcFlips = 0, ubwcErrs = 0, ubwcRegs = 0;
+    uint32_t ubwcOp = 0x0001u, ubwcLastIova = 0, ubwcSame = 0, ubwcDelayUs = 0, ubwcSameErr = 0;
+    bool ubwcRevPipes = false, ubwcLastSame = false;
+    uint32_t ubwcLastErr[4] = {};
+    uint32_t linFmt[4] = {}, linUnpack[4] = {}, linOp[4] = {}, linMeta[4] = {}, linStr0[4] = {}, linStr1[4] = {}, linUctl[4] = {};
     uint32_t found[8] = {};
     uint32_t ufs[4] = {};
 } gDpu;
@@ -150,7 +169,25 @@ void tlbAll() {
     for (int i = 0; i < 1000 && (rd(gDpu.cb.va, 0x7f4u) & 1u); ++i) IODelay(10);
 }
 
+void ubwcRestoreLinearLocked() {
+    const uintptr_t m = gDpu.mdss.va;
+    for (unsigned p = 0; p < 4u; ++p) {
+        const uint32_t r = kRec0[p];
+        wr(m, r + kRecUbwcErr,  0x80000000u);
+        wr(m, r + kRecFmt,      gDpu.linFmt[p]);
+        wr(m, r + kRecUnpack,   gDpu.linUnpack[p]);
+        wr(m, r + kRecOpMode,   gDpu.linOp[p]);
+        wr(m, r + kRecUbwcCtl,  gDpu.linUctl[p]);
+        wr(m, r + kRecStride,   gDpu.linStr0[p]);
+        wr(m, r + kRecStride1,  gDpu.linStr1[p]);
+        wr(m, r + kRecMetaAddr, gDpu.linMeta[p]);
+        wr(m, r + kRecXy,       p * (3392u / 4u));
+    }
+    gDpu.ubwcActive = false;
+}
+
 bool pipesToPanel(bool wait) {
+    if (gDpu.ubwcActive) ubwcRestoreLinearLocked();
     for (unsigned p = 0; p < 4u; ++p) wr(gDpu.mdss.va, kRec0[p] + kRecAddr, gDpu.panel);
     wr(gDpu.mdss.va, kCtl0Flush, gDpu.flushMask);
     for (int i = 0; wait && i < 100; ++i) {
@@ -398,6 +435,180 @@ extern "C" int iceland_dpu_ubwc_live_test(uint64_t user_va, uint32_t size,
     __atomic_store_n(&gUbwcTestBusy, 0u, __ATOMIC_RELEASE);
     return rc;
 }
+
+static bool ubwcExtractPages(IOMemoryDescriptor *md, uint32_t bytes, uint64_t *pages, uint32_t maxPages, uint32_t *outCount) {
+    uint32_t n = 0;
+    for (IOByteCount off = 0; off < bytes && n < maxPages; ) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = md->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 0xfffULL) || !segLen) return false;
+        for (IOByteCount at = 0; at < segLen && off + at < bytes && n < maxPages; at += 0x1000u) {
+            pages[n++] = pa + at;
+        }
+        off += segLen;
+    }
+    *outCount = n;
+    return n == maxPages;
+}
+
+extern "C" int iceland_dpu_ubwc_reg(uint64_t lin_va, uint32_t lin_sz, uint64_t comp_va, uint32_t comp_sz) {
+    if (!gDpu.live || !gDpu.ubwcWs || !gUbwcLock) return -1;
+    if (!lin_va || (lin_va & 0xfffULL) || lin_sz < kUbwcPixelBytes) return -2;
+    IOMemoryDescriptor *lmd = IOMemoryDescriptor::withAddressRange(
+        static_cast<mach_vm_address_t>(lin_va), kUbwcPixelBytes, kIODirectionOut, current_task());
+    if (!lmd || lmd->prepare() != kIOReturnSuccess) {
+        if (lmd) lmd->release();
+        return -3;
+    }
+    IOByteCount sl0 = 0, sll = 0;
+    const uint64_t pa0 = lmd->getPhysicalSegment(0, &sl0, kIOMemoryMapperNone);
+    const uint64_t paLast = lmd->getPhysicalSegment(kUbwcPixelBytes - 0x1000u, &sll, kIOMemoryMapperNone);
+    lmd->complete();
+    lmd->release();
+    if (!pa0 || !paLast || (pa0 & 0xfffULL) || (paLast & 0xfffULL)) return -4;
+
+    if (!comp_va) {
+        IOMemoryDescriptor *oldMd = nullptr;
+        uint64_t *oldPages = nullptr;
+        IOLockLock(gUbwcLock);
+        for (unsigned i = 0; i < kUbwcCompsMax; ++i) {
+            if (gUbwcComps[i].md && gUbwcComps[i].linPa0 == pa0 && gUbwcComps[i].linPaLast == paLast) {
+                oldMd = gUbwcComps[i].md;
+                oldPages = gUbwcComps[i].pages;
+                gUbwcComps[i] = {};
+                gUbwcNextGen++;
+                if (gDpu.ubwcRegs) gDpu.ubwcRegs--;
+                break;
+            }
+        }
+        IOLockUnlock(gUbwcLock);
+        if (oldMd) {
+            IOSleep(25); // Let in-flight DPU VSync frames retire before unpinning.
+            oldMd->complete();
+            oldMd->release();
+        }
+        if (oldPages) IOFree(oldPages, kUbwcPages * sizeof(uint64_t));
+        return 0;
+    }
+
+    if ((comp_va & 0xfffULL) || comp_sz < kUbwcTotalBytes) return -5;
+    IOMemoryDescriptor *cmd = IOMemoryDescriptor::withAddressRange(
+        static_cast<mach_vm_address_t>(comp_va), kUbwcTotalBytes, kIODirectionOut, current_task());
+    uint64_t *pages = static_cast<uint64_t *>(IOMalloc(kUbwcPages * sizeof(uint64_t)));
+    uint32_t count = 0;
+    if (!cmd || !pages || cmd->prepare() != kIOReturnSuccess ||
+        !ubwcExtractPages(cmd, kUbwcTotalBytes, pages, kUbwcPages, &count)) {
+        if (cmd) { cmd->complete(); cmd->release(); }
+        if (pages) IOFree(pages, kUbwcPages * sizeof(uint64_t));
+        return -6;
+    }
+    // Ensure CPU-written 0x1F UBWC flag plane is flushed from D-cache to DRAM for DPU 13.0.
+    if (IOMemoryMap *cm = cmd->map(kIOMapAnywhere | kIOMapCopybackCache)) {
+        if (uintptr_t kva = static_cast<uintptr_t>(cm->getVirtualAddress())) {
+            cleanRange(kva, kUbwcMetaBytes);
+        }
+        cm->release();
+    }
+
+    IOMemoryDescriptor *oldMd = nullptr;
+    uint64_t *oldPages = nullptr;
+    int slot = -1;
+    IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcCompsMax; ++i) {
+        if (gUbwcComps[i].md && gUbwcComps[i].linPa0 == pa0 && gUbwcComps[i].linPaLast == paLast) {
+            slot = (int)i; break;
+        }
+        if (slot < 0 && !gUbwcComps[i].md) slot = (int)i;
+    }
+    if (slot >= 0) {
+        oldMd = gUbwcComps[slot].md;
+        oldPages = gUbwcComps[slot].pages;
+        if (!oldMd) gDpu.ubwcRegs++;
+        gUbwcComps[slot] = { pa0, paLast, cmd, pages, count, ++gUbwcNextGen };
+    }
+    IOLockUnlock(gUbwcLock);
+    if (slot < 0) {
+        cmd->complete(); cmd->release();
+        IOFree(pages, kUbwcPages * sizeof(uint64_t));
+        return -7;
+    }
+    if (oldMd) { IOSleep(25); oldMd->complete(); oldMd->release(); }
+    if (oldPages) IOFree(oldPages, kUbwcPages * sizeof(uint64_t));
+    iceland_power_log("iu: reg s=%d g=%u n=%u\n", slot, gUbwcNextGen, gDpu.ubwcRegs);
+    return 0;
+}
+
+extern "C" bool iceland_dpu_ubwc_ws_on(void) {
+    return gDpu.live && gDpu.ubwcWs && !gDpu.ubwcErr;
+}
+
+extern "C" uint32_t iceland_dpu_ubwc_gen(uint64_t pa0, uint64_t paLast) {
+    if (!gDpu.live || !gDpu.ubwcWs || gDpu.ubwcErr || !gUbwcLock) return 0u;
+    uint32_t gen = 0u;
+    IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcCompsMax; ++i) {
+        if (gUbwcComps[i].md && gUbwcComps[i].linPa0 == pa0 && gUbwcComps[i].linPaLast == paLast) {
+            gen = gUbwcComps[i].gen; break;
+        }
+    }
+    IOLockUnlock(gUbwcLock);
+    return gen;
+}
+
+extern "C" uint32_t iceland_dpu_ubwc_map(unsigned slot, uint64_t pa0, uint64_t paLast,
+                                         uint32_t *outGen, uint64_t *outPa) {
+    if (!gDpu.live || !gDpu.ubwcWs || gDpu.ubwcErr || !gUbwcLock || slot >= kSlots) return 0u;
+    if (__atomic_load_n(&gUbwcTestBusy, __ATOMIC_ACQUIRE) != 0u && slot == kSlots - 1u) return 0u;
+    uint32_t iova = 0u;
+    IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcCompsMax; ++i) {
+        if (gUbwcComps[i].md && gUbwcComps[i].linPa0 == pa0 && gUbwcComps[i].linPaLast == paLast) {
+            iova = iceland_dpu_map(slot, gUbwcComps[i].pages, gUbwcComps[i].count);
+            if (iova) {
+                if (outGen) *outGen = gUbwcComps[i].gen;
+                if (outPa && gUbwcComps[i].count) {
+                    outPa[0] = gUbwcComps[i].pages[0];
+                    outPa[1] = gUbwcComps[i].pages[gUbwcComps[i].count / 2u];
+                    outPa[2] = gUbwcComps[i].pages[gUbwcComps[i].count - 1u];
+                }
+            }
+            break;
+        }
+    }
+    IOLockUnlock(gUbwcLock);
+    return iova;
+}
+
+extern "C" void iceland_dpu_ubwc_set_op(uint32_t op) {
+    if (op & 0x40000000u) {
+        gDpu.ubwcDelayUs = op & 0xfffu; // 0..4095 us pre-flush delay diagnostic
+        return;
+    }
+    gDpu.ubwcOp = (op & 0xffffu) | 1u;
+    gDpu.ubwcRevPipes = (op & 0x80000000u) != 0u;
+    if (gDpu.live && gDpu.ubwcActive) {
+        const uintptr_t m = gDpu.mdss.va;
+        for (unsigned p = 0; p < 4u; ++p) {
+            const uint32_t r = kRec0[p];
+            const uint32_t xp = gDpu.ubwcRevPipes ? (3u - p) : p;
+            wr(m, r + kRecOpMode, gDpu.linOp[p] | gDpu.ubwcOp);
+            wr(m, r + kRecXy, xp * (3392u / 4u));
+        }
+        wr(m, kCtl0Flush, gDpu.flushMask);
+    }
+}
+
+extern "C" void iceland_dpu_ubwc_stat(char *out, uint32_t outSz) {
+    if (!out || !outSz) return;
+    const uintptr_t m = gDpu.mdss.va;
+    const uint32_t s = m ? rd(m, kMdssUbwcStatic) : 0u;
+    const uint32_t o0 = m ? rd(m, kRec0[0] + kRecOpMode) : 0u;
+    snprintf(out, outSz, "ws=%u act=%u e=%u/%u/%u si=%u reg=%u fl=%u s=%x o=%x d=%u le=%x/%x/%x/%x",
+             gDpu.ubwcWs ? 1u : 0u, gDpu.ubwcActive ? 1u : 0u,
+             gDpu.ubwcErr ? 1u : 0u, gDpu.ubwcErrs, gDpu.ubwcSameErr, gDpu.ubwcSame,
+             gDpu.ubwcRegs, gDpu.ubwcFlips, s, o0, gDpu.ubwcDelayUs,
+             gDpu.ubwcLastErr[0], gDpu.ubwcLastErr[1], gDpu.ubwcLastErr[2], gDpu.ubwcLastErr[3]);
+}
 }  // namespace
 
 extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32_t stride) {
@@ -564,6 +775,21 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
 
     iceland_power_log("icedpu: ACTIVE zero-copy DPU 13.0 direct scanout bank=%u (SMR=%u, %u x 32MiB @ 0x%x, frames %u->%u/100ms)\n",
                       gDpu.bank, smrN, kSlots, kSlotBase, frame0, frame1);
+    for (unsigned p = 0; p < 4u; ++p) {
+        const uint32_t r = kRec0[p];
+        gDpu.linFmt[p]    = rd(gDpu.mdss.va, r + kRecFmt);
+        gDpu.linUnpack[p] = rd(gDpu.mdss.va, r + kRecUnpack);
+        gDpu.linOp[p]     = rd(gDpu.mdss.va, r + kRecOpMode);
+        gDpu.linMeta[p]   = rd(gDpu.mdss.va, r + kRecMetaAddr);
+        gDpu.linStr0[p]   = rd(gDpu.mdss.va, r + kRecStride);
+        gDpu.linStr1[p]   = rd(gDpu.mdss.va, r + kRecStride1);
+        gDpu.linUctl[p]   = rd(gDpu.mdss.va, r + kRecUbwcCtl);
+    }
+    uint32_t wsOn = 0;
+    if (PE_parse_boot_argn("dpu-ubwc-ws", &wsOn, sizeof wsOn) && wsOn == 1u) {
+        gUbwcLock = IOLockAlloc();
+        gDpu.ubwcWs = (gUbwcLock != nullptr);
+    }
     ubwcLogSnapshot("boot");
     uint32_t ubwcMode = 0;
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof ubwcMode) && ubwcMode != 0u) {
@@ -598,16 +824,68 @@ extern "C" bool iceland_dpu_faulted(void) {
     return true;
 }
 
+extern "C" bool iceland_dpu_flip_ubwc(uint32_t iova) {
+    if (!gDpu.live || iceland_dpu_faulted()) return false;
+    if (gDpu.ubwcErr) return false;
+    if (__atomic_load_n(&gUbwcTestBusy, __ATOMIC_ACQUIRE) != 0u) return true;
+    const uintptr_t m = gDpu.mdss.va;
+    if (!gDpu.ubwcActive) {
+        for (unsigned p = 0; p < 4u; ++p) {
+            const uint32_t r = kRec0[p];
+            wr(m, r + kRecUbwcErr,  0x80000000u);
+            wr(m, r + kRecFmt,      kUbwcFmtXb24);
+            wr(m, r + kRecUnpack,   kUbwcUnpackAb24);
+            wr(m, r + kRecOpMode,   gDpu.linOp[p] | gDpu.ubwcOp);
+            wr(m, r + kRecXy,       (gDpu.ubwcRevPipes ? (3u - p) : p) * (3392u / 4u));
+            wr(m, r + kRecUbwcCtl,  kUbwcCtrlRgb32);
+            wr(m, r + kRecStride,   kUbwcYstride0);
+            wr(m, r + kRecStride1,  0u);
+        }
+        gDpu.ubwcActive = true;
+    }
+    gDpu.ubwcLastSame = (iova == gDpu.ubwcLastIova);
+    if (gDpu.ubwcLastSame) gDpu.ubwcSame++;
+    gDpu.ubwcLastIova = iova;
+    if (gDpu.ubwcDelayUs) IODelay(gDpu.ubwcDelayUs);
+    for (unsigned p = 0; p < 4u; ++p) {
+        const uint32_t r = kRec0[p];
+        wr(m, r + kRecMetaAddr, iova);
+        wr(m, r + kRecAddr,     iova + kUbwcMetaBytes);
+    }
+    wr(m, kCtl0Flush, gDpu.flushMask);
+    gDpu.ubwcFlips++;
+    return true;
+}
+
 extern "C" bool iceland_dpu_flip(uint32_t iova) {
     if (!gDpu.live || iceland_dpu_faulted()) return false;
     if (__atomic_load_n(&gUbwcTestBusy, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (gDpu.ubwcActive) ubwcRestoreLinearLocked();
     for (unsigned p = 0; p < 4u; ++p) wr(gDpu.mdss.va, kRec0[p] + kRecAddr, iova);
     wr(gDpu.mdss.va, kCtl0Flush, gDpu.flushMask);
     return true;
 }
 
 extern "C" bool iceland_dpu_flushed(void) {
-    return !gDpu.live || (rd(gDpu.mdss.va, kCtl0Flush) & gDpu.flushMask) == 0u;
+    if (!gDpu.live) return true;
+    if ((rd(gDpu.mdss.va, kCtl0Flush) & gDpu.flushMask) != 0u) return false;
+    if (gDpu.ubwcActive) {
+        uint32_t e0 = rd(gDpu.mdss.va, kRec0[0] + kRecUbwcErr);
+        uint32_t e1 = rd(gDpu.mdss.va, kRec0[1] + kRecUbwcErr);
+        uint32_t e2 = rd(gDpu.mdss.va, kRec0[2] + kRecUbwcErr);
+        uint32_t e3 = rd(gDpu.mdss.va, kRec0[3] + kRecUbwcErr);
+        if (e0 | e1 | e2 | e3) {
+            gDpu.ubwcErrs++;
+            if (gDpu.ubwcLastSame) gDpu.ubwcSameErr++;
+            gDpu.ubwcLastErr[0] = e0; gDpu.ubwcLastErr[1] = e1;
+            gDpu.ubwcLastErr[2] = e2; gDpu.ubwcLastErr[3] = e3;
+            for (unsigned p = 0; p < 4u; ++p) wr(gDpu.mdss.va, kRec0[p] + kRecUbwcErr, 0x80000000u);
+            if (gDpu.ubwcErrs <= 8u) {
+                iceland_power_log("iu: e#%u f=%u %x/%x/%x/%x\n", gDpu.ubwcErrs, gDpu.ubwcFlips, e0, e1, e2, e3);
+            }
+        }
+    }
+    return true;
 }
 
 extern "C" uint32_t iceland_dpu_panel_iova(void) {
