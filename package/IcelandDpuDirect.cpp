@@ -16,6 +16,7 @@
 extern "C" {
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint32_t height, uint32_t stride);
+int iceland_dpu_dfps_set(uint32_t hz);
 uint32_t iceland_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
 bool iceland_dpu_flip(uint32_t iova);
 bool iceland_dpu_flushed(void);
@@ -47,7 +48,6 @@ constexpr uint32_t kRecStride1 = 0x60u;
 constexpr uint32_t kRecFmt     = 0x00u;
 constexpr uint32_t kRecUnpack  = 0x04u;
 constexpr uint32_t kRecOpMode  = 0x08u;
-constexpr uint32_t kRecCdp     = 0x78u;
 constexpr uint32_t kRecUbwcCtl = 0x90u;
 constexpr uint32_t kRecUbwcErr = 0xd0u;
 constexpr uint32_t kRecSize    = 0x14u;
@@ -55,10 +55,7 @@ constexpr uint32_t kRecXy      = 0x18u;
 constexpr uint32_t kRec0[4]    = { 0x2d000u, 0x36000u, 0x3f000u, 0x48000u };
 
 // DPU 13.0 MDSS global UBWC control registers (verified from OPD2513 msm_drm.ko sde_hw_reset_ubwc).
-constexpr uint32_t kMdssUbwcVer    = 0x058u;
 constexpr uint32_t kMdssUbwcStatic = 0x144u;
-constexpr uint32_t kMdssUbwcCtrl2  = 0x150u;
-constexpr uint32_t kMdssUbwcPred   = 0x154u;
 
 // 3392x2400 BGRA8 / XB24 UBWC layout (identical in sde_format_get_plane_sizes & ubwc_a740.cpp).
 constexpr uint32_t kUbwcPixelPitch = 13568u;
@@ -69,10 +66,7 @@ constexpr uint32_t kUbwcPixelBytes = 32563200u;  // 13568 * 2400 = 31.055 MiB
 constexpr uint32_t kUbwcTotalBytes = kUbwcMetaBytes + kUbwcPixelBytes; // 32,718,848 B (7988 pages <= 32 MiB slot)
 constexpr uint32_t kUbwcFmtXb24    = 0x800237ffu; // SDE_FETCH_UBWC | XB24 (alpha disabled)
 constexpr uint32_t kUbwcUnpackAb24 = 0x03010002u; // msm_drm.ko AB24/XB24 unpack
-constexpr uint32_t kUbwcUnpackAr24 = 0x03020001u; // GOP linear AR24 (BGRA) unpack
 constexpr uint32_t kUbwcCtrlRgb32  = 0xc0000000u; // REC0+0x90 for UBWC >= 5.0 flag=0x4
-constexpr uint32_t kUbwcStaticHbb16 = 0x106bu;     // OPD2513 DT: hbb=3(16)|static=1|swz=6|mt=1
-constexpr uint8_t  kUbwcUncompByte  = 0x1fu;       // Verified A840 uncompressed sentinel
 constexpr uint32_t kUbwcCompsMax    = 8u;
 constexpr uint32_t kUbwcPages       = kUbwcTotalBytes / 0x1000u; // 7988
 
@@ -208,232 +202,12 @@ void bankBack() {
     wr(gDpu.cb.va, 0x3cu, gDpu.found[5]);
     if (gDpu.va64) wr(gDpu.cb.va, 0x10u, gDpu.found[0]);
 }
-void ubwcLogSnapshot(const char *tag) {
-    const uintptr_t m = gDpu.mdss.va;
-    const uint32_t r0 = kRec0[0];
-    iceland_power_log("iu[%s]: v=%x s=%x c2=%x p=%x c0=%x/%x/%x/%x\n",
-                      tag, rd(m, kMdssUbwcVer), rd(m, kMdssUbwcStatic),
-                      rd(m, kMdssUbwcCtrl2), rd(m, kMdssUbwcPred),
-                      rd(m, 0x200f4u), rd(m, 0x200fcu), rd(m, 0x2012cu), rd(m, 0x20130u));
-    iceland_power_log("iu[%s]: v0 f=%x u=%x o=%x s0=%x s1=%x c=%x uc=%x ue=%x\n",
-                      tag, rd(m, r0 + kRecFmt), rd(m, r0 + kRecUnpack), rd(m, r0 + kRecOpMode),
-                      rd(m, r0 + kRecStride), rd(m, r0 + kRecStride1), rd(m, r0 + kRecCdp),
-                      rd(m, r0 + kRecUbwcCtl), rd(m, r0 + kRecUbwcErr));
-}
+void ubwcLogSnapshot(const char *) {}
 
-void ubwcClearSlot(unsigned slot) {
-    if (slot >= kSlots) return;
-    uint64_t *l3 = ptTable(3u + slot * (kSlotBytes >> 21));
-    for (unsigned i = 0; i < kSlotBytes / 0x1000u; ++i) l3[i] = 0ULL;
-    cleanRange(reinterpret_cast<uintptr_t>(l3), (kSlotBytes / 0x1000u) * 8u);
-    tlbAll();
-}
+void ubwcStaticSelfTest(uint32_t) {}
 
-int ubwcRunTestOnPages(const uint64_t *pages, uint32_t nPages,
-                       uint32_t staticVal, uint32_t unpackVal, uint32_t holdMs,
-                       bool saveSlotPtes, char *out, uint32_t outSz) {
-    constexpr unsigned kTestSlot = kSlots - 1u;
-    constexpr uint32_t kSlotPtes = kSlotBytes / 0x1000u; // 8192
-    if (!gDpu.live || !pages || nPages == 0u || nPages > kSlotPtes) return -1;
-    if (holdMs < 200u) holdMs = 200u;
-    if (holdMs > 15000u) holdMs = 15000u;
-
-    uint64_t *l3 = ptTable(3u + kTestSlot * (kSlotBytes >> 21));
-    uint64_t *savedPtes = nullptr;
-    if (saveSlotPtes) {
-        savedPtes = static_cast<uint64_t *>(IOMalloc(kSlotPtes * sizeof(uint64_t)));
-        if (!savedPtes) return -2;
-        memcpy(savedPtes, l3, kSlotPtes * sizeof(uint64_t));
-    }
-
-    for (uint32_t i = 0; i < kSlotPtes; ++i) l3[i] = (i < nPages) ? leafEntry(pages[i]) : 0ULL;
-    cleanRange(reinterpret_cast<uintptr_t>(l3), kSlotPtes * sizeof(uint64_t));
-    tlbAll();
-    const uint32_t iova = kSlotBase + kTestSlot * kSlotBytes;
-
-    struct SavedPipe {
-        uint32_t fmt, unpack, op, addr, meta, str0, str1, uctl;
-    } saved[4] = {};
-    const uintptr_t m = gDpu.mdss.va;
-    const uint32_t savedStatic = rd(m, kMdssUbwcStatic);
-    for (unsigned p = 0; p < 4u; ++p) {
-        const uint32_t r = kRec0[p];
-        saved[p].fmt    = rd(m, r + kRecFmt);
-        saved[p].unpack = rd(m, r + kRecUnpack);
-        saved[p].op     = rd(m, r + kRecOpMode);
-        saved[p].addr   = rd(m, r + kRecAddr);
-        saved[p].meta   = rd(m, r + kRecMetaAddr);
-        saved[p].str0   = rd(m, r + kRecStride);
-        saved[p].str1   = rd(m, r + kRecStride1);
-        saved[p].uctl   = rd(m, r + kRecUbwcCtl);
-    }
-
-    const uint32_t f0 = rd(m, 0x18f0acu);
-    const uint32_t opOr = 1u | (staticVal >> 16);
-    staticVal &= 0xffffu;
-    if (staticVal) wr(m, kMdssUbwcStatic, staticVal);
-    const uint32_t staticRb = rd(m, kMdssUbwcStatic);
-
-    for (unsigned p = 0; p < 4u; ++p) {
-        const uint32_t r = kRec0[p];
-        wr(m, r + kRecUbwcErr,  0x80000000u);
-        wr(m, r + kRecFmt,      kUbwcFmtXb24);
-        wr(m, r + kRecUnpack,   unpackVal);
-        wr(m, r + kRecOpMode,   saved[p].op | opOr);
-        wr(m, r + kRecUbwcCtl,  kUbwcCtrlRgb32);
-        wr(m, r + kRecStride,   kUbwcYstride0);
-        wr(m, r + kRecStride1,  0u);
-        wr(m, r + kRecMetaAddr, iova);
-        wr(m, r + kRecAddr,     iova + kUbwcMetaBytes);
-    }
-    wr(m, kCtl0Flush, gDpu.flushMask);
-    uint32_t ms = 0;
-    for (; ms < 100u && (rd(m, kCtl0Flush) & gDpu.flushMask); ++ms) IOSleep(1);
-
-    bool faulted = false;
-    const uint32_t steps = (holdMs + 99u) / 100u;
-    for (uint32_t i = 0; i < steps; ++i) {
-        IOSleep(100);
-        if (iceland_dpu_faulted()) { faulted = true; break; }
-    }
-
-    const uint32_t f1 = rd(m, 0x18f0acu);
-    const uint32_t u0 = rd(m, kRec0[0] + kRecUbwcErr);
-    const uint32_t u1 = rd(m, kRec0[1] + kRecUbwcErr);
-    const uint32_t u2 = rd(m, kRec0[2] + kRecUbwcErr);
-    const uint32_t u3 = rd(m, kRec0[3] + kRecUbwcErr);
-    const uint32_t fsr = rd(gDpu.cb.va, 0x58u);
-    if (out && outSz) {
-        snprintf(out, outSz, "%s s=%x(%x) u=%x fl=%ums f=%u->%u ue=%x/%x/%x/%x fsr=%x",
-                 faulted ? "FLT" : "OK", staticRb, savedStatic, unpackVal, ms,
-                 f0, f1, u0, u1, u2, u3, fsr);
-        iceland_power_log("iu: %s\n", out);
-    } else {
-        iceland_power_log("iu: %s s=%x u=%x fl=%ums f=%u->%u ue=%x/%x/%x/%x fsr=%x\n",
-                          faulted ? "FLT" : "OK", staticRb, unpackVal, ms,
-                          f0, f1, u0, u1, u2, u3, fsr);
-    }
-
-    // Restore exact original MDSS UBWC_STATIC and VIG0..3 REC0 registers (even after fault).
-    wr(m, kMdssUbwcStatic, savedStatic);
-    for (unsigned p = 0; p < 4u; ++p) {
-        const uint32_t r = kRec0[p];
-        wr(m, r + kRecUbwcErr,  0x80000000u);
-        wr(m, r + kRecFmt,      saved[p].fmt);
-        wr(m, r + kRecUnpack,   saved[p].unpack);
-        wr(m, r + kRecOpMode,   saved[p].op);
-        wr(m, r + kRecUbwcCtl,  saved[p].uctl);
-        wr(m, r + kRecStride,   saved[p].str0);
-        wr(m, r + kRecStride1,  saved[p].str1);
-        wr(m, r + kRecMetaAddr, saved[p].meta);
-        wr(m, r + kRecAddr,     saved[p].addr);
-    }
-    wr(m, kCtl0Flush, gDpu.flushMask);
-    for (int i = 0; i < 100 && (rd(m, kCtl0Flush) & gDpu.flushMask); ++i) IOSleep(1);
-    if (!faulted) {
-        if (savedPtes) {
-            memcpy(l3, savedPtes, kSlotPtes * sizeof(uint64_t));
-            cleanRange(reinterpret_cast<uintptr_t>(l3), kSlotPtes * sizeof(uint64_t));
-            tlbAll();
-        } else {
-            ubwcClearSlot(kTestSlot);
-        }
-    }
-    if (savedPtes) IOFree(savedPtes, kSlotPtes * sizeof(uint64_t));
-    return faulted ? -4 : 0;
-}
-
-void ubwcStaticSelfTest(uint32_t mode) {
-    // mode 1: 0x106b + AB24 unpack (0x03010002), mode 2: 0x106b + AR24 unpack (0x03020001)
-    if (!gDpu.live || (mode != 1u && mode != 2u)) return;
-    static_assert(kUbwcTotalBytes <= kSlotBytes, "UBWC BGRA8 3392x2400 must fit 32 MiB slot");
-    static_assert((kUbwcMetaBytes & 0xfffu) == 0u && (kUbwcTotalBytes & 0xfffu) == 0u,
-                  "UBWC planes must be 4 KiB aligned");
-
-    constexpr uint32_t kNumPages = kUbwcTotalBytes / 0x1000u;
-    constexpr uint32_t kTilesX = 3392u / 64u;
-    constexpr uint32_t kTilesY = 2400u / 16u;
-
-    IOBufferMemoryDescriptor *buf = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionInOut, kUbwcTotalBytes, 0x1000u);
-    uint64_t *pages = static_cast<uint64_t *>(IOMalloc(kNumPages * sizeof(uint64_t)));
-    if (!buf || !pages || buf->prepare() != kIOReturnSuccess) {
-        if (buf) buf->release();
-        if (pages) IOFree(pages, kNumPages * sizeof(uint64_t));
-        return;
-    }
-    uint8_t *base = reinterpret_cast<uint8_t *>(buf->getBytesNoCopy());
-    if (!base) {
-        buf->complete(); buf->release(); IOFree(pages, kNumPages * sizeof(uint64_t));
-        return;
-    }
-    memset(base, kUbwcUncompByte, kUbwcMetaBytes);
-    const bool bgraOrder = (mode == 2u);
-    const uint32_t cTL = bgraOrder ? 0xffff0000u : 0xff0000ffu;
-    const uint32_t cTR = 0xff00ff00u;
-    const uint32_t cBL = bgraOrder ? 0xff0000ffu : 0xffff0000u;
-    const uint32_t cBR = 0xffffffffu;
-    uint32_t *pix = reinterpret_cast<uint32_t *>(base + kUbwcMetaBytes);
-    for (uint32_t ty = 0; ty < kTilesY; ++ty) {
-        for (uint32_t tx = 0; tx < kTilesX; ++tx) {
-            const uint32_t c = (ty < kTilesY / 2u)
-                                   ? ((tx < kTilesX / 2u) ? cTL : cTR)
-                                   : ((tx < kTilesX / 2u) ? cBL : cBR);
-            uint32_t *tile = pix + ((size_t)ty * kTilesX + tx) * 1024u;
-            for (uint32_t k = 0; k < 1024u; ++k) tile[k] = c;
-        }
-    }
-    cleanRange(reinterpret_cast<uintptr_t>(base), kUbwcTotalBytes);
-    uint32_t n = 0;
-    for (uint32_t off = 0; off < kUbwcTotalBytes && n < kNumPages; off += 0x1000u) {
-        IOByteCount segLen = 0;
-        const uint64_t pa = buf->getPhysicalSegment(static_cast<IOByteCount>(off), &segLen, kIOMemoryMapperNone);
-        if (!pa || (pa & 0xfffULL)) break;
-        pages[n++] = pa;
-    }
-    if (n == kNumPages) {
-        (void)ubwcRunTestOnPages(pages, n, kUbwcStaticHbb16,
-                                 bgraOrder ? kUbwcUnpackAr24 : kUbwcUnpackAb24,
-                                 4000u, false, nullptr, 0);
-    }
-    IOFree(pages, kNumPages * sizeof(uint64_t));
-    buf->complete();
-    buf->release();
-}
-
-extern "C" int iceland_dpu_ubwc_live_test(uint64_t user_va, uint32_t size,
-                                          uint32_t static_val, uint32_t unpack_val,
-                                          uint32_t hold_ms, char *out, uint32_t out_sz) {
-    if (!gDpu.live || user_va == 0u || (user_va & 0xfffULL) || size < kUbwcTotalBytes) return -1;
-    if (__atomic_exchange_n(&gUbwcTestBusy, 1u, __ATOMIC_ACQ_REL) != 0u) return -5;
-    constexpr uint32_t kNumPages = kUbwcTotalBytes / 0x1000u;
-    int rc = -6;
-    IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
-        static_cast<mach_vm_address_t>(user_va), kUbwcTotalBytes, kIODirectionOut, current_task());
-    uint64_t *pages = static_cast<uint64_t *>(IOMalloc(kNumPages * sizeof(uint64_t)));
-    if (md && pages && md->prepare() == kIOReturnSuccess) {
-        uint32_t n = 0;
-        for (IOByteCount off = 0; off < kUbwcTotalBytes && n < kNumPages; ) {
-            IOByteCount segLen = 0;
-            const addr64_t pa = md->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
-            if (!pa || (pa & 0xfffULL) || !segLen) break;
-            for (IOByteCount at = 0; at < segLen && off + at < kUbwcTotalBytes && n < kNumPages; at += 0x1000u) {
-                pages[n++] = pa + at;
-            }
-            off += segLen;
-        }
-        if (n == kNumPages) {
-            IOSleep(50); // Let any in-flight WindowServer CTL0 flush settle.
-            rc = ubwcRunTestOnPages(pages, n, static_val, unpack_val, hold_ms, true, out, out_sz);
-        } else {
-            rc = -7;
-        }
-        md->complete();
-    }
-    if (md) md->release();
-    if (pages) IOFree(pages, kNumPages * sizeof(uint64_t));
-    __atomic_store_n(&gUbwcTestBusy, 0u, __ATOMIC_RELEASE);
-    return rc;
+extern "C" int iceland_dpu_ubwc_live_test(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, char *, uint32_t) {
+    return -1;
 }
 
 static bool ubwcExtractPages(IOMemoryDescriptor *md, uint32_t bytes, uint64_t *pages, uint32_t maxPages, uint32_t *outCount) {
@@ -795,7 +569,199 @@ extern "C" bool iceland_dpu_direct_start(uint64_t panel_pa, uint32_t width, uint
     if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof ubwcMode) && ubwcMode != 0u) {
         ubwcStaticSelfTest(ubwcMode);
     }
+    uint32_t dfpsHz = 0;
+    if (PE_parse_boot_argn("dpu-dfps", &dfpsHz, sizeof dfpsHz) && dfpsHz == 144u) {
+        (void)iceland_dpu_dfps_set(144u);
+    }
     return gDpu.live;
+}
+
+namespace {
+constexpr uint32_t kIntfDsi0Off = 0x18f000u; // INTF_1 (DSI_0)
+constexpr uint32_t kIntfDsi1Off = 0x190000u; // INTF_2 (DSI_1)
+constexpr uint64_t kDsi0Pa      = 0x09ac0000ULL;
+constexpr uint64_t kDsi1Pa      = 0x09ac3000ULL;
+constexpr uint64_t kDsiSize     = 0x1000ULL;
+constexpr uint32_t kDsiVidActH  = 0x024u;
+constexpr uint32_t kDsiVidActV  = 0x028u;
+constexpr uint32_t kDsiVidTotal = 0x02cu;
+constexpr uint32_t kDsiVidHsync = 0x030u;
+constexpr uint32_t kDsiVidVsync = 0x038u;
+constexpr uint32_t kDsiTimingDb = 0x1e8u;
+
+struct DfpsSaved {
+    uint32_t intf[2][12];
+    uint32_t intfCfg[2], intfPf[2];
+    uint32_t dsi[2][6];
+    uint32_t hactive, vactive;
+    uint32_t vtotal120, htotal120;
+    uint32_t curHz;
+    bool valid;
+};
+
+struct DfpsState {
+    MapWin dsi[2];
+    DfpsSaved saved;
+    bool mapped, failed;
+} gDfps = {};
+static volatile uint32_t gDfpsVtotal = 0;
+
+static constexpr uint32_t dfpsIOff(int i) { return i ? kIntfDsi1Off : kIntfDsi0Off; }
+static constexpr uint32_t dfpsIReg(int r) {
+    return (r == 0) ? 0x08u : (r == 1) ? 0x0cu : (r == 2) ? 0x14u : (r == 3) ? 0x1cu :
+           (r == 4) ? 0x24u : (r == 5) ? 0x2cu : (r == 6) ? 0x34u : (r == 7) ? 0x3cu :
+           (r == 8) ? 0x40u : (r == 9) ? 0x44u : (r == 10) ? 0x48u : 0x4cu;
+}
+static constexpr uint32_t dfpsDReg(int r) {
+    return (r == 0) ? kDsiVidActH : (r == 1) ? kDsiVidActV : (r == 2) ? kDsiVidTotal :
+           (r == 3) ? kDsiVidHsync : (r == 4) ? kDsiVidVsync : kDsiTimingDb;
+}
+
+static bool dfpsEnsureMap() {
+    if (gDfps.mapped) return true;
+    if (gDfps.failed || !gDpu.live) return false;
+    if (!mapMmio(gDfps.dsi[0], kDsi0Pa, kDsiSize) || !mapMmio(gDfps.dsi[1], kDsi1Pa, kDsiSize)) {
+        gDfps.failed = true;
+        return false;
+    }
+    const uintptr_t m = gDpu.mdss.va;
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t io = dfpsIOff(i);
+        gDfps.saved.intfCfg[i] = rd(m, io + 0x04u);
+        gDfps.saved.intfPf[i]  = rd(m, io + 0x170u);
+        for (int r = 0; r < 12; ++r) gDfps.saved.intf[i][r] = rd(m, io + dfpsIReg(r));
+        for (int r = 0; r < 6; ++r)  gDfps.saved.dsi[i][r]  = rd(gDfps.dsi[i].va, dfpsDReg(r));
+    }
+    const uint32_t h0 = gDfps.saved.dsi[0][0]; // ACTIVE_H: (end<<16)|start
+    const uint32_t v0 = gDfps.saved.dsi[0][1]; // ACTIVE_V: (end<<16)|start
+    gDfps.saved.hactive = (h0 >> 16) - (h0 & 0xffffu);
+    gDfps.saved.vactive = (v0 >> 16) - (v0 & 0xffffu);
+    gDfps.saved.htotal120 = (gDfps.saved.intf[0][0] >> 16);
+    gDfps.saved.vtotal120 = gDfps.saved.htotal120 ? (gDfps.saved.intf[0][1] / gDfps.saved.htotal120) : 0u;
+    gDfps.saved.curHz = 120u;
+    gDfps.saved.valid = true;
+    gDfps.mapped = true;
+    return true;
+}
+
+static bool dfpsWaitLineWindow(uint32_t minLine, uint32_t maxLine) {
+    const uintptr_t b = gDpu.mdss.va + kIntfDsi0Off;
+    for (int i = 0; i < 4000; ++i) {
+        const uint32_t ln = rd(b, 0x0b0u) & 0xffffu;
+        if (ln >= minLine && ln <= maxLine) return true;
+        IODelay(10);
+    }
+    return false;
+}
+
+static void dfpsWriteTiming(uint32_t hact, uint32_t hpw, uint32_t hbp, uint32_t hfp,
+                            uint32_t vact, uint32_t vpw, uint32_t vbp, uint32_t vfp,
+                            bool restoreRaw, uint32_t mode) {
+    const uintptr_t m = gDpu.mdss.va;
+    (void)dfpsWaitLineWindow(200u, 1800u);
+
+    for (int i = 0; i < 2; ++i) wr(gDfps.dsi[i].va, kDsiTimingDb, 1u);
+    if (restoreRaw && gDfps.saved.valid) {
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t io = dfpsIOff(i);
+            for (int r = 0; r < 12; ++r) wr(m, io + dfpsIReg(r), gDfps.saved.intf[i][r]);
+            wr(m, io + 0x170u, gDfps.saved.intfPf[i]);
+            wr(m, io + 0x04u,  gDfps.saved.intfCfg[i]);
+            for (int r = 0; r < 5; ++r)  wr(gDfps.dsi[i].va, dfpsDReg(r), gDfps.saved.dsi[i][r]);
+        }
+    } else {
+        const uint32_t hStart = hpw + hbp, hEnd = hStart + hact, hTotal = hEnd + hfp;
+        const uint32_t vStart = vpw + vbp, vEnd = vStart + vact, vTotal = vEnd + vfp;
+        const uint32_t iHsync   = (hTotal << 16) | hpw;
+        const uint32_t iVperiod = vTotal * hTotal;
+        const uint32_t iVpulse  = vpw * hTotal;
+        const uint32_t iDvStart = vStart * hTotal;
+        const uint32_t iDvEnd   = (vEnd * hTotal) - 1u;
+        const uint32_t iDhctl   = ((hEnd - 1u) << 16) | hStart;
+        const uint32_t pfStart  = iVperiod - (hTotal - 1u);
+        const uint32_t dActH  = (hEnd << 16) | hStart;
+        const uint32_t dActV  = (vEnd << 16) | vStart;
+        const uint32_t dTotal = ((vTotal - 1u) << 16) | (hTotal - 1u);
+        const uint32_t dHsync = (hpw << 16);
+        const uint32_t dVsync = (vpw << 16);
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t io = dfpsIOff(i);
+            wr(m, io + 0x08u, iHsync);
+            wr(m, io + 0x0cu, iVperiod);
+            wr(m, io + 0x14u, iVpulse);
+            wr(m, io + 0x1cu, iDvStart);
+            wr(m, io + 0x24u, iDvEnd);
+            if (gDfps.saved.intf[0][5]) wr(m, io + 0x2cu, iDvStart);
+            if (gDfps.saved.intf[0][6]) wr(m, io + 0x34u, iDvEnd);
+            wr(m, io + 0x3cu, iDhctl);
+            if (gDfps.saved.intf[0][8]) wr(m, io + 0x40u, iDhctl);
+            wr(m, io + 0x170u, pfStart);
+            wr(m, io + 0x04u, (mode & 8u) ? (gDfps.saved.intfCfg[i] & 0x7fffffffu) : gDfps.saved.intfCfg[i]);
+            const uintptr_t dv = gDfps.dsi[i].va;
+            wr(dv, kDsiVidActH,  dActH);
+            wr(dv, kDsiVidActV,  dActV);
+            wr(dv, kDsiVidTotal, dTotal);
+            wr(dv, kDsiVidHsync, dHsync);
+            wr(dv, kDsiVidVsync, dVsync);
+        }
+    }
+    if (mode & 1u) {
+        // Match dsi_ctrl_hw_cmn_set_video_timing tail: write +0x1e4 = 1 before releasing TIMING_DB.
+        for (int i = 0; i < 2; ++i) wr(gDfps.dsi[i].va, 0x1e4u, 1u);
+    }
+    for (int i = 0; i < 2; ++i) wr(gDfps.dsi[i].va, kDsiTimingDb, 0u);
+    if (mode == 0u || (mode & 2u)) {
+        // Match sde_hw_ctl_trigger_flush_v1: flush INTF_1|INTF_2 via CTL_0 + 0x110 and bit 31 of CTL_FLUSH.
+        wr(m, 0x20110u, 0x6u);
+        wr(m, kCtl0Flush, gDpu.flushMask | 0x80000000u);
+    }
+}
+}  // namespace
+
+extern "C" void iceland_dpu_dfps_stat(char *out, uint32_t outSz) {
+    if (!out || !outSz) return;
+    if (!dfpsEnsureMap()) {
+        snprintf(out, outSz, "dfps=0");
+        return;
+    }
+    const uintptr_t m = gDpu.mdss.va;
+    const uint32_t f0 = rd(m, kIntfDsi0Off + 0xacu);
+    const uint32_t f1_0 = rd(m, kIntfDsi1Off + 0xacu);
+    IOSleep(200);
+    const uint32_t f1 = rd(m, kIntfDsi0Off + 0xacu);
+    const uint32_t f1_1 = rd(m, kIntfDsi1Off + 0xacu);
+    const uint32_t i0 = kIntfDsi0Off, i1 = kIntfDsi1Off;
+    const uint32_t h0 = rd(m, i0 + 0x08u), vp0 = rd(m, i0 + 0x0cu);
+    const uint32_t htot = h0 >> 16, vtot = htot ? vp0 / htot : 0u;
+    const uintptr_t d0v = gDfps.dsi[0].va, d1v = gDfps.dsi[1].va;
+    snprintf(out, outSz,
+             "c=%u f=%u/%u e=%x/%x hv=%ux%u pf=%x,%x,%x d=%x,%x,%x,%x,%x|%x,%x,%x,%x",
+             gDfps.saved.curHz, f1 - f0, f1_1 - f1_0,
+             rd(m, i0), rd(m, i1), htot, vtot,
+             rd(m, i0 + 0x04u), rd(m, i0 + 0x60u), rd(m, i0 + 0x170u),
+             rd(d0v, 0x04u), rd(d0v, 0x10u), rd(d0v, kDsiVidActH), rd(d0v, kDsiVidActV), rd(d0v, kDsiVidTotal),
+             rd(d1v, 0x04u), rd(d1v, kDsiVidActH), rd(d1v, kDsiVidActV), rd(d1v, kDsiVidTotal));
+}
+
+extern "C" int iceland_dpu_dfps_set(uint32_t hz) {
+    if (!dfpsEnsureMap()) return -1;
+    const uint32_t mode = (hz >> 16) & 0xffu;
+    hz &= 0xfffu;
+    if (hz == 0u) return 0;
+    if (hz != 120u && hz != 144u) return -2;
+    const uint32_t hact = gDfps.saved.hactive;
+    const uint32_t vact = gDfps.saved.vactive;
+    if (hact < 400u || hact > 2000u || vact != 2400u) return -3;
+    if (hz == 120u) {
+        dfpsWriteTiming(hact, 32u, 52u, 50u, vact, 2u, 272u, 26u, true, mode);
+        __atomic_store_n(&gDfpsVtotal, gDfps.saved.vtotal120, __ATOMIC_RELEASE);
+    } else {
+        dfpsWriteTiming(hact, 16u, 20u, 32u, vact, 2u, 52u, 26u, false, mode);
+        __atomic_store_n(&gDfpsVtotal, 2480u, __ATOMIC_RELEASE);
+    }
+    gDfps.saved.curHz = hz;
+    iceland_power_log("dfps=%u\n", hz);
+    return 0;
 }
 
 extern "C" uint32_t iceland_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) {
@@ -968,7 +934,9 @@ extern "C" bool iceland_dpu_refresh(uint32_t *frame, uint64_t *since_ns, uint32_
     if (!gRr.ok) return false;
     if (gRr.video != ~0u) {
         const uint32_t line = rd(gRr.intf.va, gRr.video + kIntfLines);
-        if (line < gRr.vtotal) *since_q16 = static_cast<uint32_t>((static_cast<uint64_t>(line) << 16) / gRr.vtotal);
+        const uint32_t vt = __atomic_load_n(&gDfpsVtotal, __ATOMIC_ACQUIRE);
+        const uint32_t vtot = vt ? vt : gRr.vtotal;
+        if (line < vtot) *since_q16 = static_cast<uint32_t>((static_cast<uint64_t>(line) << 16) / vtot);
     } else if (gRr.tear != ~0u) {
         const uint32_t ptr = rd(gRr.intf.va, gRr.tear + kTearRdptr) & 0xffffu;
         const uint64_t ns = static_cast<uint64_t>((ptr - gRr.init) & 0xffffu) * gRr.lineTicks * 625ULL / 12ULL;

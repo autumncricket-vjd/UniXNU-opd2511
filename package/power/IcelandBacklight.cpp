@@ -50,6 +50,8 @@ int iceland_dpu_ubwc_reg(uint64_t lin_va, uint32_t lin_sz, uint64_t comp_va, uin
     __attribute__((weak_import));
 void iceland_dpu_ubwc_set_op(uint32_t op) __attribute__((weak_import));
 void iceland_dpu_ubwc_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+void iceland_dpu_dfps_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+int iceland_dpu_dfps_set(uint32_t hz) __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklight.cpp");
 void iceland_backlight_probe(void);
@@ -547,11 +549,33 @@ public:
             return kIOReturnSuccess;
         }
         if (OSNumber *nOp = OSDynamicCast(OSNumber, dict->getObject("dpu-ubwc-op"))) {
-            if (iceland_dpu_ubwc_set_op) iceland_dpu_ubwc_set_op(nOp->unsigned32BitValue());
+            const uint32_t v = nOp->unsigned32BitValue();
+            if ((v & 0xf0000000u) == 0x20000000u) {
+                const uint32_t hz = v & 0x00ffffffu;
+                int rc = (hz && iceland_dpu_dfps_set) ? iceland_dpu_dfps_set(hz) : 0;
+                char res[384] = {};
+                if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
+                setProperty("dpu-ubwc-res", res[0] ? res : "off");
+                return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+            }
+            if (iceland_dpu_ubwc_set_op) iceland_dpu_ubwc_set_op(v);
             char res[128] = {};
             if (iceland_dpu_ubwc_stat) iceland_dpu_ubwc_stat(res, sizeof(res));
             setProperty("dpu-ubwc-res", res[0] ? res : "off");
             return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-dfps-stat")) {
+            char res[384] = {};
+            if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
+            setProperty("dpu-dfps-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (OSNumber *nHz = OSDynamicCast(OSNumber, dict->getObject("dpu-dfps-set"))) {
+            int rc = iceland_dpu_dfps_set ? iceland_dpu_dfps_set(nHz->unsigned32BitValue()) : -99;
+            char res[384] = {};
+            if (iceland_dpu_dfps_stat) iceland_dpu_dfps_stat(res, sizeof(res));
+            setProperty("dpu-dfps-res", res[0] ? res : "off");
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
         }
         uint32_t goal = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         uint32_t ms = 0;
