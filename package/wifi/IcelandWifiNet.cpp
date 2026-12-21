@@ -39,6 +39,7 @@ extern "C" {
 #include "WifiScan.h"
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
+#include "IcelandWifiPbkdf2.h"
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -639,6 +640,58 @@ unsigned collect_channels(uint32_t mhz[400]) {
   return n;
 }
 
+// Inspect the held scan cache for the target BSS's RSN IE (element 48).
+// Returns true if the BSS advertises WPA3-SAE / FT-SAE / SAE-EXT-KEY (00-0F-AC:{8,9,24}),
+// or if no matching BSS is found in the scan cache (so hidden WPA3/transition APs keep raw passphrase).
+// Returns false for confirmed WPA2-PSK-only APs so we derive the 32-byte PMK in kernel.
+static bool bss_wants_raw_passphrase(const uint8_t *ssid, uint8_t ssid_len,
+                                     const uint8_t *bssid, bool hasBssid) {
+  const int count = nw_wifi_bss_count();
+  bool matched = false;
+  auto checkIe = [](const uint8_t *ie, size_t ieLen) -> bool {
+    size_t pos = 0;
+    while (pos + 2 <= ieLen) {
+      const uint8_t id = ie[pos];
+      const size_t elen = ie[pos + 1];
+      if (pos + 2 + elen > ieLen) break;
+      if (id == 48 && elen >= 8) {
+        const uint8_t *p = ie + pos + 2;
+        // RSN IE: version(2) + group_cipher(4) + pairwise_count(2) + pairwise(4*pc) + akm_count(2) + akm(4*ac)
+        const uint16_t pc = static_cast<uint16_t>(p[6] | (p[7] << 8));
+        size_t off = 8u + static_cast<size_t>(pc) * 4u;
+        if (off + 2u <= elen) {
+          const uint16_t ac = static_cast<uint16_t>(p[off] | (p[off + 1] << 8));
+          off += 2u;
+          for (uint16_t k = 0; k < ac && off + 4u <= elen; ++k, off += 4u) {
+            if (p[off] == 0x00 && p[off + 1] == 0x0f && p[off + 2] == 0xac &&
+                (p[off + 3] == 8 || p[off + 3] == 9 || p[off + 3] == 24)) {
+              return true;
+            }
+          }
+        }
+      }
+      pos += 2 + elen;
+    }
+    return false;
+  };
+  for (int pass = 0; pass < 2 && !matched; ++pass) {
+    const bool byBssid = (pass == 0) && hasBssid;
+    if (pass == 0 && !hasBssid) continue;
+    for (int i = 0; i < count; ++i) {
+      nw_bss_info b{};
+      if (nw_wifi_bss_get(i, &b) != 0) continue;
+      const bool hit = byBssid
+          ? (memcmp(b.bssid, bssid, 6) == 0)
+          : (b.ssid_len == ssid_len && memcmp(b.ssid, ssid, ssid_len) == 0);
+      if (!hit) continue;
+      matched = true;
+      const size_t ieLen = b.ie_len <= sizeof(b.ie) ? b.ie_len : sizeof(b.ie);
+      if (checkIe(b.ie, ieLen)) return true;
+    }
+  }
+  return !matched;
+}
+
 int apple80211(bool set, apple80211req &rq) {
   if (__atomic_exchange_n(&gAnnounceAvailable, 0u, __ATOMIC_ACQ_REL)) {
     post_driver_available(gPower);
@@ -656,20 +709,28 @@ int apple80211(bool set, apple80211req &rq) {
   if (set) {
     switch (type) {
     case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
-      static uint64_t gFirstPowerMs = 0;
+      static bool gSawPowerOn = false;
+      static bool gBootGuardUsed = false;
       const uint64_t nowMs = continuous_ms();
-      if (!gFirstPowerMs) gFirstPowerMs = nowMs;
-      // Ignore stale persisted OFF replay from airportd during the first 25s of startup so Wi-Fi boots ON cleanly.
-      if (in[2] == 0 && (nowMs - gFirstPowerMs) < 25000ULL) {
+      if (in[2] != 0) gSawPowerOn = true;
+      // Ignore a single stale persisted OFF replay from airportd during the first 25s of boot uptime so Wi-Fi boots ON cleanly.
+      // Never lock out subsequent user OFF toggles (previously measured from first kPower call instead of boot uptime).
+      if (in[2] == 0 && !gSawPowerOn && !gBootGuardUsed && nowMs < 25000ULL) {
+        gBootGuardUsed = true;
         gPower = true;
-        log(6, "wifi-net: power set 0 ignored during boot guard -> keeping ON");
+        log(6, "wifi-net: power set 0 ignored during boot guard (up=%llu ms) -> keeping ON",
+            static_cast<unsigned long long>(nowMs));
         nw_wifi_power(true);
         sheng_wifi_wake();
         post_event(kEvPowerChanged, nullptr, 0);
         post_driver_available(true);
         return 0;
       }
-      gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); post_driver_available(gPower); return 0; }
+      gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u (up=%llu ms)", in[2], static_cast<unsigned long long>(nowMs));
+      if (!gPower) disconnect_user();
+      nw_wifi_power(gPower); sheng_wifi_wake();
+      post_event(kEvPowerChanged, nullptr, 0); post_driver_available(gPower);
+      return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -749,9 +810,18 @@ int apple80211(bool set, apple80211req &rq) {
         for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; }
         keyLength = 64;
       } else if (hasKey && a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63) {
-        // cipher 10: pass raw passphrase straight to wpa_supplicant so WPA3-SAE and WPA2/WPA3 hotspots work
-        memcpy(pass, a.key, a.key_length);
-        keyLength = a.key_length;
+        // cipher 10: WPA3-SAE / transition APs (or uncached hidden APs) need the raw passphrase;
+        // confirmed WPA2-PSK-only APs use kernel PBKDF2-HMAC-SHA1(4096) -> 64-char hex PMK.
+        if (bss_wants_raw_passphrase(a.ssid, a.ssid_length, a.bssid, hasBssid)) {
+          memcpy(pass, a.key, a.key_length);
+          keyLength = a.key_length;
+        } else {
+          uint8_t pmk[32];
+          iceland_wpa2_pmk(reinterpret_cast<const char *>(a.key), a.key_length, a.ssid, a.ssid_length, pmk);
+          for (int i = 0; i < 32; i++) { pass[2 * i] = hex[pmk[i] >> 4]; pass[2 * i + 1] = hex[pmk[i] & 15]; }
+          memset(pmk, 0, sizeof pmk);
+          keyLength = 64;
+        }
       }
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
       gUserJoin = true; gLinkSuppressed = false;
