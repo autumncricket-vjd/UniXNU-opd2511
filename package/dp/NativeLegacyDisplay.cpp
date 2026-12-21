@@ -1062,7 +1062,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         NativeAdrenoSurfaceFenceInfo sfi={};
         bool known=false;
-        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);
+        // Phase 2b UBWC companion BOs are owned NM_RES_TEXTURE_2D allocations, so they are NOT in
+        // backend-xnu-adreno's imported-IOSurface submit manifest (job.writes). Using per-surface
+        // E1 matching would see surf_target==0 with writes_complete==true and flip immediately while
+        // the GPU is still rendering! Wait on the real global GPU fence (with IRQ wake) for UBWC slots.
+        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr) && !slot->isUbwc;
         if(useE1Query) {
             known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);
             submitted=sfi.global_submitted;retired=sfi.global_retired;
