@@ -43,6 +43,9 @@ extern "C" {
 #include "LidClamshell.h"
 extern kmod_info_t g_kernel_kmod_info;
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+int iceland_dpu_ubwc_live_test(uint64_t user_va, uint32_t size, uint32_t static_val,
+                               uint32_t unpack_val, uint32_t hold_ms, char *out, uint32_t out_sz)
+    __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklight.cpp");
 void iceland_backlight_probe(void);
@@ -502,6 +505,24 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
+        if (OSDictionary *ut = OSDynamicCast(OSDictionary, dict->getObject("dpu-ubwc-test"))) {
+            if (!iceland_dpu_ubwc_live_test) return kIOReturnUnsupported;
+            OSNumber *nVa = OSDynamicCast(OSNumber, ut->getObject("va"));
+            OSNumber *nSz = OSDynamicCast(OSNumber, ut->getObject("sz"));
+            OSNumber *nSt = OSDynamicCast(OSNumber, ut->getObject("st"));
+            OSNumber *nUp = OSDynamicCast(OSNumber, ut->getObject("up"));
+            OSNumber *nMs = OSDynamicCast(OSNumber, ut->getObject("ms"));
+            char res[128] = {};
+            int rc = iceland_dpu_ubwc_live_test(
+                nVa ? nVa->unsigned64BitValue() : 0ULL,
+                nSz ? nSz->unsigned32BitValue() : 0u,
+                nSt ? nSt->unsigned32BitValue() : 0x106bu,
+                nUp ? nUp->unsigned32BitValue() : 0x03010002u,
+                nMs ? nMs->unsigned32BitValue() : 4000u,
+                res, sizeof(res));
+            setProperty("dpu-ubwc-res", res[0] ? res : (rc == 0 ? "OK" : "ERR"));
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
         uint32_t goal = __atomic_load_n(&gCurrentLevel, __ATOMIC_ACQUIRE);
         uint32_t ms = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) {
