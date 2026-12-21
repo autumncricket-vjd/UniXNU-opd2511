@@ -232,6 +232,8 @@ int ubwcRunTestOnPages(const uint64_t *pages, uint32_t nPages,
     }
 
     const uint32_t f0 = rd(m, 0x18f0acu);
+    const uint32_t opOr = 1u | (staticVal >> 16);
+    staticVal &= 0xffffu;
     if (staticVal) wr(m, kMdssUbwcStatic, staticVal);
     const uint32_t staticRb = rd(m, kMdssUbwcStatic);
 
@@ -240,7 +242,7 @@ int ubwcRunTestOnPages(const uint64_t *pages, uint32_t nPages,
         wr(m, r + kRecUbwcErr,  0x80000000u);
         wr(m, r + kRecFmt,      kUbwcFmtXb24);
         wr(m, r + kRecUnpack,   unpackVal);
-        wr(m, r + kRecOpMode,   saved[p].op | 1u);
+        wr(m, r + kRecOpMode,   saved[p].op | opOr);
         wr(m, r + kRecUbwcCtl,  kUbwcCtrlRgb32);
         wr(m, r + kRecStride,   kUbwcYstride0);
         wr(m, r + kRecStride1,  0u);
