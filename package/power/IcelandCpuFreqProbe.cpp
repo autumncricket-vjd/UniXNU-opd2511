@@ -81,10 +81,10 @@ constexpr uint32_t kFcDbSet       = 0xfu;
 // SM8850P CPU TSENS TM blocks: tsens1 (0x0c22a000, 12 sensors -> dom0), tsens3 (0x0c22c000, 4 sensors -> dom1)
 constexpr uint64_t kTsensBase[2]  = { 0x0c22a000ULL, 0x0c22c000ULL };
 constexpr uint32_t kTsensCount[2] = { 12u, 4u };
-constexpr int32_t  kHotDeci       = 800;   // 80.0 C: gentle step-down to sustained tablet floor
-constexpr int32_t  kCoolDeci      = 720;   // 72.0 C: climb back +1 level per 1000 ms
-constexpr int32_t  kTooHotDeci    = 860;   // 86.0 C: faster step-down to cool-down floor + 10 s hold
-constexpr int32_t  kEmergDeci     = 920;   // 92.0 C: instant emergency clamp to emergMin
+constexpr int32_t  kHotDeci       = 840;   // 84.0 C: gentle step-down to sustained gaming/daily sweet spot
+constexpr int32_t  kCoolDeci      = 760;   // 76.0 C: smooth climb back +1 level per 1000 ms
+constexpr int32_t  kTooHotDeci    = 900;   // 90.0 C: faster step-down to cool-down floor + 4 s hold (stays below GPU 98 C clamp)
+constexpr int32_t  kEmergDeci     = 950;   // 95.0 C: instant emergency clamp before GPU/SoC thermal wall
 
 // Standard ARM SCMI shared memory layout (DEN0056)
 struct ScmiShmem {
@@ -268,6 +268,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
     uint32_t domCur[2] = { 0, 0 };
     uint32_t domSustPerf[2] = { 0, 0 };
     uint32_t domSustKHz[2] = { 0, 0 };
+    uint32_t domMaxOppPerf[2] = { 0, 0 };
+    uint32_t domMaxOppKHz[2] = { 0, 0 };
 
     const unsigned scanDomains = numDomains > 2u ? 2u : numDomains;
     for (unsigned d = 0; d < scanDomains; ++d) {
@@ -289,27 +291,61 @@ void cpufreqWorker(void *arg, wait_result_t) {
         int getRc = scmiXfer(ctx, kProtoPerf, kPerfLevelGet, &domArg, 1, rx, 20, &rxN);
         if (getRc == 0 && rxN >= 1) curLevel = rx[0];
 
-        // Probe first page of PERF_DESCRIBE_LEVELS to inspect SCMI v4.0 OPP table layout
-        uint32_t descArgs[2] = { d, 0u };
-        uint32_t descRx[20] = {};
-        unsigned descN = 0;
-        if (scmiXfer(ctx, kProtoPerf, kPerfDescribeLevels, descArgs, 2, descRx, 20, &descN) == 0 && descN >= 6) {
-            iceland_power_log("[cpufreq] dom%u desc0 n=%u num=0x%x w=(%u,%u,%u,%u,%u | %u,%u,%u,%u,%u)\n",
-                              d, descN, descRx[0],
-                              descRx[1], descRx[2], descRx[3], descRx[4], descRx[5],
-                              descN > 6 ? descRx[6] : 0u, descN > 7 ? descRx[7] : 0u,
-                              descN > 8 ? descRx[8] : 0u, descN > 9 ? descRx[9] : 0u,
-                              descN > 10 ? descRx[10] : 0u);
+        // Paginate PERF_DESCRIBE_LEVELS to discover all OPPs (including Boost OPPs above domSustainedPerf)
+        uint32_t maxOppPerf = domSustainedPerf;
+        uint32_t maxOppKHz = domSustainedKHz;
+        uint32_t totalOpps = 0u;
+        uint32_t nextIdx = 0u;
+        for (unsigned page = 0; page < 32u; ++page) {
+            uint32_t descArgs[2] = { d, nextIdx };
+            uint32_t descRx[24] = {};
+            unsigned descN = 0;
+            if (scmiXfer(ctx, kProtoPerf, kPerfDescribeLevels, descArgs, 2, descRx, 24, &descN) != 0 || descN < 4) {
+                break;
+            }
+            const uint32_t numRet = descRx[0] & 0xfffu;
+            const uint32_t numRem = (descRx[0] >> 16) & 0xffffu;
+            if (numRet == 0u) break;
+            const unsigned stride = (descN >= 1u + numRet * 5u) ? 5u : ((descN >= 1u + numRet * 3u) ? 3u : 0u);
+            if (page == 0u && descN >= 6u) {
+                iceland_power_log("[cpufreq] dom%u desc0 n=%u num=0x%x stride=%u w=(%u,%u,%u,%u,%u | %u,%u,%u,%u,%u)\n",
+                                  d, descN, descRx[0], stride,
+                                  descRx[1], descRx[2], descRx[3], descRx[4], descRx[5],
+                                  descN > 6 ? descRx[6] : 0u, descN > 7 ? descRx[7] : 0u,
+                                  descN > 8 ? descRx[8] : 0u, descN > 9 ? descRx[9] : 0u,
+                                  descN > 10 ? descRx[10] : 0u);
+            }
+            if (stride == 0u) break;
+            for (uint32_t k = 0; k < numRet; ++k) {
+                const uint32_t base = 1u + k * stride;
+                const uint32_t pVal = descRx[base + 0u];
+                const uint32_t indFreq = (stride >= 5u) ? descRx[base + 3u] : 0u;
+                // Accept boost OPPs in the same small-index performance_level domain as domSustainedPerf
+                if (domSustainedPerf && pVal > maxOppPerf && pVal <= (domSustainedPerf + 24u)) {
+                    maxOppPerf = pVal;
+                    if (indFreq > 0u) {
+                        uint64_t fKHz = domMult ? ((uint64_t)indFreq * domMult) / 1000ULL : (uint64_t)indFreq;
+                        if (fKHz > maxOppKHz) maxOppKHz = (uint32_t)fKHz;
+                    }
+                }
+            }
+            totalOpps += numRet;
+            nextIdx += numRet;
+            if (numRem == 0u) break;
         }
+        domMaxOppPerf[d] = maxOppPerf;
+        domMaxOppKHz[d] = maxOppKHz;
 
         auto toMHz = [&](uint32_t pv) -> uint32_t {
+            if (maxOppPerf && maxOppKHz && pv == maxOppPerf)
+                return maxOppKHz / 1000u;
             if (domSustainedPerf && domSustainedKHz)
                 return (uint32_t)((uint64_t)pv * domSustainedKHz / ((uint64_t)domSustainedPerf * 1000ULL));
             return pv > 10000u ? pv / 1000u : pv;
         };
 
-        // On SM8850P PDP-SCMI v4.0, PERF_LEVEL_GET/SET take the domain performance level index (0..domSustainedPerf).
-        uint32_t bestPerf = domSustainedPerf;
+        // On SM8850P PDP-SCMI v4.0, PERF_LEVEL_GET/SET take the domain performance level index (0..maxOppPerf).
+        uint32_t bestPerf = maxOppPerf ? maxOppPerf : domSustainedPerf;
         if (capMHz && domSustainedPerf && domSustainedKHz) {
             uint64_t capped = ((uint64_t)capMHz * 1000ULL * domSustainedPerf) / domSustainedKHz;
             if (capped < 1ULL) capped = 1ULL;
@@ -318,8 +354,9 @@ void cpufreqWorker(void *arg, wait_result_t) {
         domTarget[d] = bestPerf;
         domCur[d] = curLevel;
 
-        iceland_power_log("[cpufreq] dom%u '%s' flags=0x%x sust=%uMHz(%u) mult=%u cur=%u(%uMHz) target=%u(%uMHz)\n",
-                          d, domName, domFlags, domSustainedKHz / 1000u, domSustainedPerf, domMult,
+        iceland_power_log("[cpufreq] dom%u '%s' flags=0x%x opps=%u sust=%uMHz(%u) max=%uMHz(%u) mult=%u cur=%u(%uMHz) target=%u(%uMHz)\n",
+                          d, domName, domFlags, totalOpps, domSustainedKHz / 1000u, domSustainedPerf,
+                          maxOppKHz / 1000u, maxOppPerf, domMult,
                           curLevel, toMHz(curLevel), bestPerf, toMHz(bestPerf));
 
         if (mode >= 2u && bestPerf > 0u && bestPerf != curLevel) {
@@ -347,6 +384,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
     //   - Active tick: 25 ms; Idle tick: 100 ms; TSENS thermal guard: 500 ms.
     if (mode >= 2u && (tsensWin[0].va || tsensWin[1].va) && (domTarget[0] || domTarget[1])) {
         auto domMHz = [&](unsigned d, uint32_t pv) -> uint32_t {
+            if (domMaxOppPerf[d] && domMaxOppKHz[d] && pv == domMaxOppPerf[d])
+                return domMaxOppKHz[d] / 1000u;
             if (domSustPerf[d] && domSustKHz[d])
                 return (uint32_t)((uint64_t)pv * domSustKHz[d] / ((uint64_t)domSustPerf[d] * 1000ULL));
             return pv;
@@ -360,12 +399,12 @@ void cpufreqWorker(void *arg, wait_result_t) {
         uint32_t thermalCap[2] = { domTarget[0], domTarget[1] };
         uint32_t idleLvl[2] = { 1u, 1u }; // Deep idle OPP (~384-550 MHz) for minimal idle leakage
         uint32_t floorLvl[2] = {
-            domTarget[0] > 19u ? 19u : 8u,
-            domTarget[1] > 17u ? 17u : 8u,
+            pctLvl(0, 76u),
+            pctLvl(1, 76u),
         };
         const uint32_t severeFloorLvl[2] = {
-            domTarget[0] > 15u ? 15u : 6u,
-            domTarget[1] > 13u ? 13u : 5u,
+            pctLvl(0, 62u),
+            pctLvl(1, 62u),
         };
         const uint32_t inputFloor[2]    = { pctLvl(0, 78u), pctLvl(1, 65u) };
         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
@@ -492,7 +531,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                                 (lastUtil[0] < 10u) && (lastUtil[1] < 10u);
             if (!wakeFresh) {
                 uint64_t deadline = 0;
-                clock_interval_to_deadline(atIdle ? 150 : 25, NSEC_PER_MSEC, &deadline);
+                clock_interval_to_deadline(atIdle ? 100 : 25, NSEC_PER_MSEC, &deadline);
                 (void)assert_wait_deadline(event_t(&gBoostWait), THREAD_UNINT, deadline);
                 thread_block(THREAD_CONTINUE_NULL);
             }
@@ -513,7 +552,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
 
             // Check TSENS + battery thermal guard every 200 ms for fast down-throttle;
-            // keep climb-back-up paced at 1000 ms with a 10 s hold after >= 86 C to avoid sawtooth spikes.
+            // keep climb-back-up paced at 1000 ms (+1 level/s) with a 4 s hold after >= 90 C.
             if (lastTsensNs == 0 || (tNs - lastTsensNs) >= 200000000ULL) {
                 lastTsensNs = tNs;
                 const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 1000000000ULL);
@@ -532,32 +571,32 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     uint32_t cap = thermalCap[d];
                     const uint32_t severeFloor = severeFloorLvl[d];
                     const bool holdActive = (tNs < hotHoldUntilNs[d]);
-                    if (temp[d] >= kEmergDeci || battT >= 445) { // >= 92.0 C die or >= 44.5 C battery: instant emergency clamp
+                    if (temp[d] >= kEmergDeci || battT >= 445) { // >= 95.0 C die or >= 44.5 C battery: instant emergency clamp
                         const uint32_t emergMin = (d == 0u) ? 12u : 10u;
-                        hotHoldUntilNs[d] = tNs + 10000000000ULL;
+                        hotHoldUntilNs[d] = tNs + 4000000000ULL;
                         if (cap > emergMin) {
                             cap = emergMin;
                         }
-                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 86 C die or >= 42.5 C battery
-                        hotHoldUntilNs[d] = tNs + 10000000000ULL;
+                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 90 C die or >= 42.5 C battery
+                        hotHoldUntilNs[d] = tNs + 4000000000ULL;
                         if (cap > severeFloor) {
-                            cap = (cap > severeFloor + 4u) ? (cap - 4u) : severeFloor;
+                            cap = (cap > severeFloor + 3u) ? (cap - 3u) : severeFloor;
                         } else if (allowClimb && cap < severeFloor) {
-                            cap = cap + 1u;
+                            cap = (cap + 1u <= severeFloor) ? (cap + 1u) : severeFloor;
                         }
-                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 80 C die or >= 40.5 C battery
+                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 84 C die or >= 40.5 C battery
                         if (cap > floorLvl[d]) {
                             cap = (cap > floorLvl[d] + 2u) ? (cap - 2u) : floorLvl[d];
                         } else if (allowClimb && cap < floorLvl[d]) {
-                            cap = cap + 1u;
+                            cap = (cap + 1u <= floorLvl[d]) ? (cap + 1u) : floorLvl[d];
                         }
-                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 72 C & cool battery
+                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 76 C & cool battery
                         const uint32_t maxRecov = holdActive ? floorLvl[d] : domTarget[d];
                         if (cap < maxRecov) {
                             cap = (cap + 1u <= maxRecov) ? (cap + 1u) : maxRecov;
                         }
                     } else if (allowClimb && cap < floorLvl[d] && battT < 425) {
-                        cap = cap + 1u;
+                        cap = (cap + 1u <= floorLvl[d]) ? (cap + 1u) : floorLvl[d];
                     }
                     if (cap != thermalCap[d]) {
                         thermalCap[d] = cap;
@@ -641,7 +680,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
                 if (want < domCur[d]) {
                     const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
-                    const uint32_t holdNeed = trulyIdle ? 1u : 2u;
+                    const uint32_t holdNeed = trulyIdle ? 2u : 3u;
                     if (++downHold[d] < holdNeed) {
                         want = domCur[d];
                     } else {

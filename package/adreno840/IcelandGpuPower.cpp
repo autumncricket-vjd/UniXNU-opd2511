@@ -913,6 +913,7 @@ static uint32_t gpuDcvsLevelFor(uint64_t hz, uint32_t top) {
     return l;
 }
 extern "C" void iceland_gpu_activity_notify(uint32_t busyPct) __attribute__((weak_import));
+extern "C" void iceland_cpu_telemetry(uint32_t out[8]) __attribute__((weak_import));
 extern "C" int32_t iceland_soc_max_temp_deci(void) __attribute__((weak_import));
 extern "C" int32_t iceland_battery_temp_deci(void) __attribute__((weak_import));
 extern "C" volatile uint32_t iceland_pm_lpm __attribute__((weak_import));
@@ -926,7 +927,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
     __atomic_store_n(&gDcvsBootEndTicks, mach_absolute_time() + bootBwTicks, __ATOMIC_RELEASE);
     const uint32_t standbyLvl = (topMax >= 5u) ? 5u : topMax;   // L5 = 342 MHz gentle wake standby
     const uint32_t uiFloorLvl = (topMax >= 12u) ? 12u : topMax; // L12 = 646 MHz LPM UI cap
-    const uint32_t uiDragFloorLvl = (topMax >= 15u) ? 15u : topMax; // L15 = 902 MHz smooth 120Hz Liquid Glass SYSMEM floor
+    const uint32_t uiDragFloorLvl = (topMax >= 18u) ? 18u : topMax; // L18 = 1200 MHz smooth 144Hz Liquid Glass SYSMEM floor (bounded by thermalTop & LPM)
     const uint32_t start = topMax >= 5u ? 5u : 1u;
     uint32_t cur = minLevel > start ? minLevel : start;
     gDcvsLevel = cur;
@@ -1140,10 +1141,18 @@ static void gpuDcvsThread(void *, wait_result_t) {
         if (want < floor) want = floor;
         if (want > top) want = top;
         const bool bootBwExpired = !bootBwDone && (t >= __atomic_load_n(&gDcvsBootEndTicks, __ATOMIC_ACQUIRE));
+        uint32_t cpuMaxUtil = 0u;
+        if (&iceland_cpu_telemetry) {
+            uint32_t ct[8] = {};
+            iceland_cpu_telemetry(ct);
+            cpuMaxUtil = (ct[2] > ct[6]) ? ct[2] : ct[6];
+        }
         uint32_t minBw = 3u;
-        if (lastGpuT < 960 && lastBattT < 445) {
-            if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for 120Hz Liquid Glass SYSMEM drag & 3D
-            else if (uiActive || (lpmOn && smoothBusy >= 35u)) minBw = 9u; // 16.5 GB/s LPM cap
+        if (!lpmOn && cpuMaxUtil >= 65u && lastBattT < 425) {
+            minBw = 11u; // Keep full 20.8 GB/s LPDDR5X/LLCC during heavy CPU workloads while keeping battery cool
+        } else if (lastGpuT < 960 && lastBattT < 450) {
+            if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for UI/3D
+            else if (uiActive || (lpmOn && (smoothBusy >= 35u || cpuMaxUtil >= 40u))) minBw = 9u; // 16.5 GB/s LPM cap
         }
         if (want != cur || bootBwExpired || minBw != prevMinBw) {
             if (gpuDcvsVote(want, minBw)) {
