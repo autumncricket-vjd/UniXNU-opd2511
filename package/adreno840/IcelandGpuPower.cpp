@@ -1070,11 +1070,12 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 iceland_gpu_activity_notify(35u);
             }
         }
-        // SM8850P tablet-friendly GPU + battery thermal control (checked every 500 ms):
-        //   gpuT >= 96C / cpuT >= 98C / battT >= 44.5C: step down toward L11 (578 MHz)
-        //   gpuT >= 88C / battT >= 42.5C: converge smoothly to L14 (826 MHz)
-        //   gpuT >= 82C / battT >= 40.5C: converge smoothly to L16 (967 MHz sustained gaming sweet spot)
-        //   gpuT <= 78C && cpuT < 85C && battT < 39.5C: climb +1 back up to L18 (1200 MHz)
+        // SM8850P 3nm tablet-friendly GPU + battery thermal control (checked every 500 ms;
+        // Qualcomm gpuss tj_cfg = 105.0C, battery limits strictly preserved at 40.5/42.5/44.5C):
+        //   gpuT >= 101C / cpuT >= 104C / battT >= 44.5C: step down toward L11 (578 MHz)
+        //   gpuT >= 97C / battT >= 42.5C: converge smoothly to L14 (826 MHz)
+        //   gpuT >= 94C / battT >= 40.5C: converge smoothly to L16 (967 MHz sustained gaming sweet spot)
+        //   gpuT <= 90C && cpuT < 94C && battT < 39.5C: climb +1 back up to L18 (1200 MHz)
         {
             uint64_t thNs = 0;
             absolutetime_to_nanoseconds(t - lastThermalT, &thNs);
@@ -1088,15 +1089,15 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 const int32_t effGpuT = (gpuT > -1000) ? gpuT : cpuT;
                 lastGpuT = effGpuT;
                 if (effGpuT > -1000) __atomic_store_n(&gGpuLiveTempDeci, effGpuT, __ATOMIC_RELEASE);
-                if (effGpuT >= 960 || cpuT >= 1040 || battT >= 445) {
+                if (effGpuT >= 1010 || cpuT >= 1040 || battT >= 445) {
                     thermalTop = (thermalTop > emergFloor + 2u) ? (thermalTop - 2u) : emergFloor;
-                } else if (effGpuT >= 880 || battT >= 425) {
+                } else if (effGpuT >= 970 || battT >= 425) {
                     if (thermalTop > warmFloor) --thermalTop;
                     else if (thermalTop < warmFloor) ++thermalTop;
-                } else if (effGpuT >= 820 || battT >= 405) {
+                } else if (effGpuT >= 940 || battT >= 405) {
                     if (thermalTop > thermalFloor) --thermalTop;
                     else if (thermalTop < thermalFloor) ++thermalTop;
-                } else if (effGpuT <= 780 && cpuT < 940 && battT < 395 && thermalTop < topMax) {
+                } else if (effGpuT <= 900 && cpuT < 940 && battT < 395 && thermalTop < topMax) {
                     ++thermalTop;
                 } else if (thermalTop < warmFloor) {
                     ++thermalTop;
@@ -1154,7 +1155,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
         uint32_t minBw = 3u;
         if (!lpmOn && (cpuMaxUtil >= 25u || t < sCpuBwHoldUntil) && lastBattT < 425) {
             minBw = 11u; // Keep full LPDDR5X/LLCC bandwidth during active single/multi-core CPU workloads
-        } else if (lastGpuT < 960 && lastBattT < 450) {
+        } else if (lastGpuT < 1010 && lastBattT < 450) {
             if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for UI/3D
             else if (uiActive || (lpmOn && (smoothBusy >= 35u || cpuMaxUtil >= 40u))) minBw = 9u; // 16.5 GB/s LPM cap
         }
