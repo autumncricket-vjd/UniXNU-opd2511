@@ -1147,8 +1147,12 @@ static void gpuDcvsThread(void *, wait_result_t) {
             iceland_cpu_telemetry(ct);
             cpuMaxUtil = (ct[2] > ct[6]) ? ct[2] : ct[6];
         }
+        static uint64_t sCpuBwHoldUntil = 0;
+        if (!lpmOn && cpuMaxUtil >= 25u && lastBattT < 425) {
+            sCpuBwHoldUntil = t + uiBurstTicks; // Hold full LPDDR5X/LLCC BW for 500 ms across brief gaps
+        }
         uint32_t minBw = 3u;
-        if (!lpmOn && cpuMaxUtil >= 45u && lastBattT < 425) {
+        if (!lpmOn && (cpuMaxUtil >= 25u || t < sCpuBwHoldUntil) && lastBattT < 425) {
             minBw = 11u; // Keep full LPDDR5X/LLCC bandwidth during active single/multi-core CPU workloads
         } else if (lastGpuT < 960 && lastBattT < 450) {
             if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for UI/3D

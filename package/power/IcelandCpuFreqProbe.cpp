@@ -480,10 +480,14 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
             for (unsigned cl = 0; cl < 2u; ++cl) {
                 const uint32_t avg = cnt[cl] ? (sumUtil[cl] / cnt[cl]) : 0u;
-                // Respect single-thread UI/WindowServer bursts (maxU >= 45%) so dragging/compositing never stalls
-                // on a 134-400 MHz cluster, while still blending tiny background wakeups (< 30%).
-                if (maxU[cl] >= 35u) outUtil[cl] = maxU[cl];
-                else if (maxU[cl] >= 20u) outUtil[cl] = (avg + maxU[cl] * 2u) / 3u;
+                // A 100%-busy single thread migrating across 2-3 cores within a 40 ms sample window
+                // splits its busy ticks across cores (e.g. maxU=35..50%, sumUtil=95..100%). Use
+                // capped cluster busy sum when sumUtil >= 40% so migrating single-thread workloads
+                // never look like 40% idle and drop cluster clock or LPDDR5X bandwidth!
+                const uint32_t cappedSum = (sumUtil[cl] > 100u) ? 100u : sumUtil[cl];
+                if (cappedSum >= 40u) outUtil[cl] = cappedSum;
+                else if (maxU[cl] >= 30u) outUtil[cl] = maxU[cl];
+                else if (maxU[cl] >= 18u) outUtil[cl] = (avg + maxU[cl] * 2u) / 3u;
                 else outUtil[cl] = (avg * 2u + maxU[cl]) / 3u;
             }
             return anyValid;
@@ -661,16 +665,16 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 uint32_t want = floor;
                 const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
-                    const uint32_t maxBoostThresh = (d == 1u) ? 55u : 50u;
+                    const uint32_t maxBoostThresh = 28u;
                     if (curUtil >= maxBoostThresh) {
                         want = effCap;
                         downHold[d] = 0u;
-                    } else if (curUtil >= 12u) {
-                        // Target ~50% utilization with a responsive ramp base (~1.3-1.6 GHz) so UI/frame
+                    } else if (curUtil >= 10u) {
+                        // Target ~50% utilization with a responsive ramp base (~1.6-2.0 GHz) so UI/frame
                         // dispatch waking from 134/169 MHz deep idle never gets trapped at 400 MHz.
-                        const uint32_t rampBase = pctLvl(d, 40u);
+                        const uint32_t rampBase = pctLvl(d, 48u);
                         uint32_t base = (domCur[d] > rampBase) ? domCur[d] : rampBase;
-                        uint32_t need = (base * curUtil + 49u) / 50u;
+                        uint32_t need = (base * curUtil + 34u) / 35u;
                         if (need < idleLvl[d]) need = idleLvl[d];
                         if (need > effCap) need = effCap;
                         if (need > want) want = need;
@@ -686,14 +690,16 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     if (want > gpuFirstCap) want = gpuFirstCap;
                 }
                 if (want < domCur[d]) {
-                    const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 12u);
-                    const uint32_t holdNeed = trulyIdle ? 2u : 3u;
+                    const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 10u);
+                    // Hold current clock for ~500 ms (20 x 25 ms active ticks) across brief pauses/inter-subtest
+                    // gaps before stepping down cleanly to deep idle, eliminating 134/169 MHz cold-ramp penalties.
+                    const uint32_t holdNeed = trulyIdle ? 16u : 20u;
                     if (++downHold[d] < holdNeed) {
                         want = domCur[d];
                     } else {
                         downHold[d] = 0u;
                         const uint32_t diff = domCur[d] - want;
-                        uint32_t step = trulyIdle ? (diff > 8u ? 8u : diff) : (diff > 4u ? 2u : 1u);
+                        uint32_t step = trulyIdle ? (diff > 4u ? 4u : diff) : (diff > 4u ? 2u : 1u);
                         want = (domCur[d] > want + step) ? (domCur[d] - step) : want;
                     }
                 } else {
