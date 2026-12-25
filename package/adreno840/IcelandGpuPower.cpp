@@ -944,7 +944,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
           ihf_gpu_levels[minLevel].khz / 1000, ihf_gpu_levels[topMax].khz / 1000, ihf_gpu_levels[cur].khz / 1000);
     uint64_t gentleWakeTicks = 0, uiBurstTicks = 0;
     nanoseconds_to_absolutetime(48ull * NSEC_PER_MSEC, &gentleWakeTicks);
-    nanoseconds_to_absolutetime(260ull * NSEC_PER_MSEC, &uiBurstTicks);
+    nanoseconds_to_absolutetime(500ull * NSEC_PER_MSEC, &uiBurstTicks);
     uint64_t lastBusy = gpuDcvsBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, wakeUntil = 0, uiBurstUntil = 0;
     uint32_t down = 0, hold = 0;
@@ -1039,9 +1039,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
         if (submitted != lastSubmitted) {
             if (lastSubmitT) {
                 absolutetime_to_nanoseconds(t - lastSubmitT, &sinceSubmit);
-                if (sinceSubmit <= 45ull * NSEC_PER_MSEC) {
-                    // Continuous multi-frame compositing (>22 fps: window drag, scroll, gesture, mouse/touch):
-                    // latch smooth 120 Hz UI floor + full DDR BW for 260 ms, while 1 Hz idle ticks never trigger it.
+                if (sinceSubmit <= 120ull * NSEC_PER_MSEC) {
+                    // Continuous multi-frame compositing or pulsed compute (>8 Hz: window drag, scroll, Metal compute):
+                    // latch smooth 144 Hz UI/compute floor + full DDR BW for 500 ms, while 1 Hz idle ticks never trigger it.
                     uiBurstUntil = t + uiBurstTicks;
                 } else {
                     // Cold single frame (e.g. clock tick / 1 Hz dashboard redraw): modest 342 MHz wake only.
@@ -1088,7 +1088,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 const int32_t effGpuT = (gpuT > -1000) ? gpuT : cpuT;
                 lastGpuT = effGpuT;
                 if (effGpuT > -1000) __atomic_store_n(&gGpuLiveTempDeci, effGpuT, __ATOMIC_RELEASE);
-                if (effGpuT >= 960 || cpuT >= 980 || battT >= 445) {
+                if (effGpuT >= 960 || cpuT >= 1040 || battT >= 445) {
                     thermalTop = (thermalTop > emergFloor + 2u) ? (thermalTop - 2u) : emergFloor;
                 } else if (effGpuT >= 880 || battT >= 425) {
                     if (thermalTop > warmFloor) --thermalTop;
@@ -1096,7 +1096,7 @@ static void gpuDcvsThread(void *, wait_result_t) {
                 } else if (effGpuT >= 820 || battT >= 405) {
                     if (thermalTop > thermalFloor) --thermalTop;
                     else if (thermalTop < thermalFloor) ++thermalTop;
-                } else if (effGpuT <= 780 && cpuT < 850 && battT < 395 && thermalTop < topMax) {
+                } else if (effGpuT <= 780 && cpuT < 940 && battT < 395 && thermalTop < topMax) {
                     ++thermalTop;
                 } else if (thermalTop < warmFloor) {
                     ++thermalTop;
@@ -1130,9 +1130,9 @@ static void gpuDcvsThread(void *, wait_result_t) {
             } else {
                 uint64_t idleNs = 0;
                 absolutetime_to_nanoseconds(t - idleSince, &idleNs);
-                if (idleNs >= 140ull * NSEC_PER_MSEC && cur > minLevel) {
+                if (idleNs >= 400ull * NSEC_PER_MSEC && cur > minLevel) {
                     want = minLevel;
-                } else if (idleNs >= 50ull * NSEC_PER_MSEC && cur > standbyLvl) {
+                } else if (idleNs >= 150ull * NSEC_PER_MSEC && cur > standbyLvl) {
                     want = standbyLvl;
                 }
             }
@@ -1148,8 +1148,8 @@ static void gpuDcvsThread(void *, wait_result_t) {
             cpuMaxUtil = (ct[2] > ct[6]) ? ct[2] : ct[6];
         }
         uint32_t minBw = 3u;
-        if (!lpmOn && cpuMaxUtil >= 65u && lastBattT < 425) {
-            minBw = 11u; // Keep full 20.8 GB/s LPDDR5X/LLCC during heavy CPU workloads while keeping battery cool
+        if (!lpmOn && cpuMaxUtil >= 45u && lastBattT < 425) {
+            minBw = 11u; // Keep full LPDDR5X/LLCC bandwidth during active single/multi-core CPU workloads
         } else if (lastGpuT < 960 && lastBattT < 450) {
             if (!lpmOn && (uiActive || smoothBusy >= 30u || cur >= 15u)) minBw = 11u; // 20.8 GB/s full LPDDR5X for UI/3D
             else if (uiActive || (lpmOn && (smoothBusy >= 35u || cpuMaxUtil >= 40u))) minBw = 9u; // 16.5 GB/s LPM cap

@@ -79,12 +79,15 @@ constexpr uint32_t kFcDbOff       = 0x11cu;
 constexpr uint32_t kFcDbSet       = 0xfu;
 
 // SM8850P CPU TSENS TM blocks: tsens1 (0x0c22a000, 12 sensors -> dom0), tsens3 (0x0c22c000, 4 sensors -> dom1)
+// Note: 3nm Oryon Gen 3 die hotspot easily reaches 92-100 C during brief 4.4 GHz single-core bursts
+// while battery/chassis stay cool (<35 C); Qualcomm tj_cfg is 105.0 C. Use smooth staged die step-down
+// up to 104.0 C while keeping strict battery thermal caps (40.5 / 42.5 / 44.5 C) intact.
 constexpr uint64_t kTsensBase[2]  = { 0x0c22a000ULL, 0x0c22c000ULL };
 constexpr uint32_t kTsensCount[2] = { 12u, 4u };
-constexpr int32_t  kHotDeci       = 840;   // 84.0 C: gentle step-down to sustained gaming/daily sweet spot
-constexpr int32_t  kCoolDeci      = 760;   // 76.0 C: smooth climb back +1 level per 1000 ms
-constexpr int32_t  kTooHotDeci    = 900;   // 90.0 C: faster step-down to cool-down floor + 4 s hold (stays below GPU 98 C clamp)
-constexpr int32_t  kEmergDeci     = 950;   // 95.0 C: instant emergency clamp before GPU/SoC thermal wall
+constexpr int32_t  kHotDeci       = 920;   // 92.0 C: gentle step-down to high sustained floor (~3.05 / 3.70 GHz)
+constexpr int32_t  kCoolDeci      = 840;   // 84.0 C: responsive climb back up (+2 levels / 500 ms)
+constexpr int32_t  kTooHotDeci    = 980;   // 98.0 C: staged step-down to warm sustained floor (~2.68 / 3.25 GHz) + 2 s hold
+constexpr int32_t  kEmergDeci     = 1040;  // 104.0 C: emergency die clamp just below 105 C tj_cfg (battery >=44.5 C still hard-clamps)
 
 // Standard ARM SCMI shared memory layout (DEN0056)
 struct ScmiShmem {
@@ -399,12 +402,12 @@ void cpufreqWorker(void *arg, wait_result_t) {
         uint32_t thermalCap[2] = { domTarget[0], domTarget[1] };
         uint32_t idleLvl[2] = { 1u, 1u }; // Deep idle OPP (~384-550 MHz) for minimal idle leakage
         uint32_t floorLvl[2] = {
-            pctLvl(0, 76u),
-            pctLvl(1, 76u),
+            pctLvl(0, 84u),
+            pctLvl(1, 84u),
         };
         const uint32_t severeFloorLvl[2] = {
-            pctLvl(0, 62u),
-            pctLvl(1, 62u),
+            pctLvl(0, 74u),
+            pctLvl(1, 74u),
         };
         const uint32_t inputFloor[2]    = { pctLvl(0, 78u), pctLvl(1, 65u) };
         const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
@@ -552,10 +555,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
 
             // Check TSENS + battery thermal guard every 200 ms for fast down-throttle;
-            // keep climb-back-up paced at 1000 ms (+1 level/s) with a 4 s hold after >= 90 C.
+            // allow responsive climb-back (+2 levels / 500 ms) once die cools below 84 C, with 2 s hold after >= 98 C.
             if (lastTsensNs == 0 || (tNs - lastTsensNs) >= 200000000ULL) {
                 lastTsensNs = tNs;
-                const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 1000000000ULL);
+                const bool allowClimb = (lastThermalUpNs == 0 || (tNs - lastThermalUpNs) >= 500000000ULL);
                 if (allowClimb) lastThermalUpNs = tNs;
                 int32_t temp[2] = { readDomainTempDeci(0), readDomainTempDeci(1) };
                 const int32_t battT = (&iceland_battery_temp_deci) ? iceland_battery_temp_deci() : 250;
@@ -571,32 +574,36 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     uint32_t cap = thermalCap[d];
                     const uint32_t severeFloor = severeFloorLvl[d];
                     const bool holdActive = (tNs < hotHoldUntilNs[d]);
-                    if (temp[d] >= kEmergDeci || battT >= 445) { // >= 95.0 C die or >= 44.5 C battery: instant emergency clamp
-                        const uint32_t emergMin = (d == 0u) ? 12u : 10u;
+                    if (battT >= 445) { // >= 44.5 C battery: strict hard emergency clamp
+                        const uint32_t battEmergMin = (d == 0u) ? 12u : 10u;
                         hotHoldUntilNs[d] = tNs + 4000000000ULL;
+                        if (cap > battEmergMin) cap = battEmergMin;
+                    } else if (temp[d] >= kEmergDeci) { // >= 104.0 C die: fast staged clamp (keeps >= ~2.15/2.54 GHz)
+                        const uint32_t emergMin = (d == 0u) ? 16u : 15u;
+                        hotHoldUntilNs[d] = tNs + 2000000000ULL;
                         if (cap > emergMin) {
-                            cap = emergMin;
+                            cap = (cap > emergMin + 4u) ? (cap - 4u) : emergMin;
                         }
-                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 90 C die or >= 42.5 C battery
-                        hotHoldUntilNs[d] = tNs + 4000000000ULL;
+                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 98 C die or >= 42.5 C battery
+                        hotHoldUntilNs[d] = tNs + 2000000000ULL;
                         if (cap > severeFloor) {
-                            cap = (cap > severeFloor + 3u) ? (cap - 3u) : severeFloor;
+                            cap = (cap > severeFloor + 2u) ? (cap - 2u) : severeFloor;
                         } else if (allowClimb && cap < severeFloor) {
                             cap = (cap + 1u <= severeFloor) ? (cap + 1u) : severeFloor;
                         }
-                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 84 C die or >= 40.5 C battery
+                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 92 C die or >= 40.5 C battery
                         if (cap > floorLvl[d]) {
-                            cap = (cap > floorLvl[d] + 2u) ? (cap - 2u) : floorLvl[d];
+                            cap = (cap > floorLvl[d] + 1u) ? (cap - 1u) : floorLvl[d];
                         } else if (allowClimb && cap < floorLvl[d]) {
                             cap = (cap + 1u <= floorLvl[d]) ? (cap + 1u) : floorLvl[d];
                         }
-                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 395 && cap < domTarget[d]) { // <= 76 C & cool battery
+                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 405 && cap < domTarget[d]) { // <= 84 C & cool battery
                         const uint32_t maxRecov = holdActive ? floorLvl[d] : domTarget[d];
                         if (cap < maxRecov) {
-                            cap = (cap + 1u <= maxRecov) ? (cap + 1u) : maxRecov;
+                            cap = (cap + 2u <= maxRecov) ? (cap + 2u) : maxRecov;
                         }
                     } else if (allowClimb && cap < floorLvl[d] && battT < 425) {
-                        cap = (cap + 1u <= floorLvl[d]) ? (cap + 1u) : floorLvl[d];
+                        cap = (cap + 2u <= floorLvl[d]) ? (cap + 2u) : floorLvl[d];
                     }
                     if (cap != thermalCap[d]) {
                         thermalCap[d] = cap;
@@ -654,7 +661,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 uint32_t want = floor;
                 const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
-                    const uint32_t maxBoostThresh = (d == 1u) ? 70u : 55u;
+                    const uint32_t maxBoostThresh = (d == 1u) ? 55u : 50u;
                     if (curUtil >= maxBoostThresh) {
                         want = effCap;
                         downHold[d] = 0u;
@@ -674,7 +681,7 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
 
                 if (want > effCap) want = effCap;
-                if (gpuHeavy && !bootBoost && __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_RELAXED) >= 850) {
+                if (gpuHeavy && !bootBoost && __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_RELAXED) >= 930) {
                     const uint32_t gpuFirstCap = (d == 0u) ? 20u : 19u;
                     if (want > gpuFirstCap) want = gpuFirstCap;
                 }
