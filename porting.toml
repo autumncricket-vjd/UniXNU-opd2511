@@ -110,12 +110,13 @@ evidence = [
 id = "display"
 status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["dts/**", "package/IcelandLegacyDisplayProbe.cpp", "package/IcelandDpuDirect.cpp", "package/legacy-display-26C5035r.json", "package/build-iceland-legacy-display.py", "scripts/build-iceland-legacy-display.py"]
+paths = ["dts/**", "package/IcelandLegacyDisplayProbe.cpp", "package/IcelandDpuDirect.cpp", "package/legacy-display-26C5035r.json", "package/build-iceland-legacy-display.py", "scripts/build-iceland-legacy-display.py", "package/dp/**", "package/video/**"]
 inputs = ["13.2\" 3392x2400 144 Hz LCD; inherited DPU 13.0 direct scanout, cont_splash_region 0xfc800000, and dual KTZ8869 backlight driver from UniXNU-iceland@319bb6c."]
 configuration = ["NativeLegacyDisplay + IcelandLegacyDisplayProbe + IcelandDpuDirect + IcelandBacklight + dyld BGRA text_fixups."]
 procedure = ["Confirm OPD2511 panel ID, cont_splash_region, and backlight IC/I2C wiring in live.dts, then test GOP and DPU direct scanout on hardware."]
 findings = [
   "2026-12-29: Resolution/size/refresh rate match OPD2513 (3392x2400, 13.2\", up to 144 Hz); panel supplier and backlight IC still require OPD2511 live.dts verification.",
+  "2026-12-29: Synced DisplayPort Alt Mode (package/dp/**), Iris VPU 4.0 / VideoToolbox paravirt (package/video/**), IcelandDpuDirect.cpp, and build-iceland-legacy-display.py from UniXNU/UniXNU-iceland@f77b02b; OPD2511 hardware testing is pending.",
 ]
 completion = ["OPD2511 renders 3392x2400 GOP, WindowServer DPU direct scanout, and backlight brightness controls cleanly on hardware."]
 limits = ["Panel ID and backlight IC have not yet been verified on real OPD2511 hardware."]
@@ -129,13 +130,14 @@ evidence = [
 id = "input"
 status = "implemented"
 components = []
-paths = ["package/touch/**", "package/pogo/**", "package/usb/**", "package/hid-device-26C5035r.json", "package/usb-xdci-26C5035r.json", "package/usb-xhci-26C5035r.json"]
+paths = ["package/touch/**", "package/pogo/**", "package/usb/**", "package/camera/**", "package/hid-device-26C5035r.json", "package/usb-xdci-26C5035r.json", "package/usb-xhci-26C5035r.json"]
 inputs = ["Inherited NT36536 SPI touch (FW_NT36536_HUAXING.img) and DWC3 USB-C controller (dwc3@a600000) from UniXNU-iceland@319bb6c."]
 configuration = ["PIO/FIFO QcomGeniSpi + IcelandNvtProtocol + NativeHidInput/NativeHidTouch + IcelandDwc3 (299 AppleUSBXDCI/XHCI PAC bindings)."]
 procedure = ["Verify OPD2511 touch IC, SPI bus/GPIOs, firmware filename, and USB-C controller in live.dts before testing on hardware."]
 findings = [
   "2026-12-29: Inherited touch and USB-C drivers verbatim from UniXNU-iceland@319bb6c; build_touch.py still expects local FW_NT36536_HUAXING.img.",
   "2026-12-29: Synced package/pogo/** (PR #10 pogo keyboard/trackpad and cover wake) and updated touch/USB sources from UniXNU/UniXNU-iceland@f77b02b; OPD2511 pogo protocol compatibility awaits hardware testing.",
+  "2026-12-29: Added package/camera/** ownership to input area following UniXNU-iceland@f77b02b sync (mode-only update to build_camera.py; camera bring-up is untested on OPD2511).",
 ]
 completion = ["OPD2511 touch, hardware buttons, and USB-C XDCI/XHCI work cleanly on real hardware."]
 limits = ["Touch IC, panel supplier firmware, and GPIO wiring are not yet verified on real OPD2511 hardware."]
@@ -155,6 +157,7 @@ configuration = ["Inherited Adreno 840 KMD + AGXAccelerator (MetalPluginName=Nat
 procedure = ["Extract gen80200_* blobs from OPD2511 stock partitions, verify chip_id and SHA-256 against build-iceland-adreno840.py, then test Metal rendering on hardware."]
 findings = [
   "2026-12-29: Inherited Adreno 840 driver stack verbatim; build-iceland-adreno840.py still enforces OPD2513 firmware SHA-256 pins.",
+  "2026-12-29: Synced Adreno 840 updates from UniXNU/UniXNU-iceland@f77b02b (IcelandGpuPower.cpp and NativeAdrenoRing.cpp prologue/reset sequence: RingPrologueWords 11->9, RingResetWords 26->28, RingCacheFlush7 moved into reset path); OPD2511 GPU verification is pending.",
 ]
 completion = ["OPD2511 Adreno 840 chip_id, firmware hashes, KMD submissions, and WindowServer NativeMetal rendering are verified on hardware."]
 limits = ["OPD2511 GPU chip_id and stock gen80200_* firmware SHA-256 hashes have not yet been compared."]
@@ -174,6 +177,7 @@ configuration = ["IcelandWifiRuntime.cpp + IcelandWifiNet.cpp + Ath12kWifi + She
 procedure = ["Verify OPD2511 PCIe0/WCN chip ID, GPIOs, UART SE, and PMIC rails in live.dts, then test Wi-Fi and Bluetooth on hardware."]
 findings = [
   "2026-12-29: Inherited Wi-Fi 7 and Bluetooth stack verbatim from UniXNU-iceland@319bb6c; OPPO Pad 5 Pro advertises Wi-Fi 7 and Bluetooth 6.0, exact IC/wiring awaits live.dts confirmation.",
+  "2026-12-29: Synced UniXNU/UniXNU-iceland@f77b02b network changes (ShengEthernet.cpp dropped /chosen/mac-address-wifi0 publication; build_wifi.py and build_bluetooth.py mode sync); OPD2511 Wi-Fi/BT verification is pending.",
 ]
 completion = ["OPD2511 Wi-Fi association/data path and Bluetooth HCI pass on real hardware."]
 limits = ["Exact Wi-Fi/BT chip revision, GPIOs, and firmware blobs not yet verified on real OPD2511 hardware."]
@@ -241,7 +245,7 @@ evidence = [
 id = "packaging"
 status = "implemented"
 components = ["XnuPrelink", "SoftwareAES", "AppleKeyStoreState"]
-paths = ["patches/**", "scripts/package.sh", "package/KeyStoreProbe.cpp", "package/SoftwareAesProbe.cpp", "package/software-aes-26C5035r.json"]
+paths = ["patches/**", "scripts/package.sh", "package/KeyStoreProbe.cpp", "package/SoftwareAesProbe.cpp", "package/software-aes-26C5035r.json", "package/acm/**", "package/music-bridge/**"]
 inputs = ["Upstream macos-27.3-26C5035r profile (Mac17,11 / k114cap), bootimg v4, OPD2511ESP payload volume, user-supplied OPD2511 data.dbr."]
 configuration = ["board.toml [payload], [payload.adt], [payload.runtime]; inherited patches/xnu-12377/series; KeyStoreProbe and SoftwareAesProbe."]
 procedure = ["scripts/package.sh --check --os macos-27.3-26C5035r", "./unixnu build kernel -D ../UniXNU-opd2511 && ./unixnu build package -D ../UniXNU-opd2511 && ./unixnu build payload -D ../UniXNU-opd2511 && ./unixnu bootimg --uefi ../uefi-opd2511 -D ../UniXNU-opd2511"]
@@ -249,6 +253,7 @@ findings = [
   "2026-12-29: Renamed payload volume to OPD2511ESP and title to UniXNU macOS (OPPO Pad 5 Pro) while keeping patches/xnu-12377/ unchanged for clean upstream sync.",
   "2026-12-29: Added mandatory verbatim scripts/package.sh from UniXNU/templates/package.sh and .github/workflows/package.yml referencing zhangxucheng018/uefi-opd2511 (branch opd2511).",
   "2026-12-29: Synced upstream patches/xnu-12377/ (added iceland-vm16k.patch, removed iceland-music-bridge-inject.patch and iceland-vmm-hide-appleid.patch) from UniXNU/UniXNU-iceland@f77b02b.",
+  "2026-12-29: Recorded package/acm/** (MinimalAppleACM build helper mode sync) and removal of package/music-bridge/** from UniXNU/UniXNU-iceland@f77b02b.",
 ]
 completion = ["Kernel, package, firmware, payload, and boot image build cleanly with OPD2511-specific inputs and zero committed binaries."]
 limits = ["End-to-end OPD2511 bootimg build awaits real OPD2511 DTB, data.dbr, and firmware blobs."]
