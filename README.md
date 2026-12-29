@@ -16,6 +16,8 @@
 
 ### 与上游同步更新
 
+与上游 `UniXNU/UniXNU-iceland`（及配套 `uefi-iceland`）的完整同步基线、已继承提交与待同步更新见 [CHANGELOG.md](CHANGELOG.md)。
+
 ```sh
 git fetch upstream
 git merge upstream/main
@@ -68,6 +70,8 @@ This repository follows **Option B (standalone device repo synced from upstream)
 > **Zero-Binaries Policy**: Source code, device trees, kernel patches, ABI metadata JSON, build scripts, and plain-text logs only. No proprietary firmware blobs, IPSWs, DMGs, kernelcaches, `data.dbr`, or compiled binaries are stored in Git.
 
 ### Syncing Upstream Updates
+
+See [CHANGELOG.md](CHANGELOG.md) for the full sync baseline, inherited commits, and pending commits from `UniXNU/UniXNU-iceland` (and companion `uefi-iceland`).
 
 ```sh
 git fetch upstream
