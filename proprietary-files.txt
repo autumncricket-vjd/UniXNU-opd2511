@@ -1,8 +1,9 @@
-# Proprietary firmware files extracted locally from your own stock OPPO Pad 5 Pro (OPD2512) partitions.
+# Proprietary firmware files extracted locally from your own stock OPPO Pad 5 Pro CN (OPD2511) partitions.
+# (Global variant OPD2512 shares the same platform; verify hashes on your exact unit.)
 # NEVER commit any binary blobs to Git. Keep all files outside this repository (e.g. inputs/ or .cache/firmware/).
 #
 # Paths below are inherited from sister device OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@319bb6c).
-# Verify exact filenames and SHA-256 hashes against your OPD2512 stock firmware dump.
+# Verify exact filenames and SHA-256 hashes against your OPD2511 stock firmware dump.
 
 # Adreno 840 (gen8_2_1) GPU firmware (ICELAND_GPU_FW_DIR):
 # vendor/firmware/gen80200_aqe.fw
@@ -20,10 +21,10 @@
 # vendor/firmware/gen80900_sqe.fw
 # vendor/firmware/gen80900_zap.mbn
 
-# Touch controller (verify panel vendor & touch IC on OPD2512):
+# Touch controller (verify panel vendor & touch IC on OPD2511):
 # vendor/firmware/FW_NT36536_HUAXING.img
 
-# Wi-Fi (Qualcomm WCN7860 / Peach PCIe0, verify on OPD2512):
+# Wi-Fi (Qualcomm WCN7860 / Peach PCIe0, verify on OPD2511):
 # vendor/firmware_mnt/image/amss20.bin
 # vendor/firmware_mnt/image/m3.bin
 # vendor/firmware_mnt/image/aux_ucode.bin
@@ -31,7 +32,7 @@
 # vendor/firmware_mnt/image/regdb.bin
 # vendor/firmware_mnt/image/qdss_trace_config.cfg
 
-# Bluetooth (Qualcomm WCN786x QUP3 SE5 HS-UART, verify on OPD2512):
+# Bluetooth (Qualcomm WCN786x QUP3 SE5 HS-UART, verify on OPD2511):
 # vendor/bt_firmware/image/brhbtfw20.tlv
 # vendor/bt_firmware/image/brhbtnv20.bin
 

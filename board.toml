@@ -1,22 +1,22 @@
 schema_version = 2
 
 [board]
-name = "opd2512"
+name = "opd2511"
 soc = "SM8850P"
 soc_source = "sm8850"
 os_profile = "macos-27.3-26C5035r"
-description = "OPPO Pad 5 Pro (OPD2512, SM8850P, 16 GB RAM baseline, 3392x2400)"
-kit = "opd2512"
+description = "OPPO Pad 5 Pro CN (OPD2511, SM8850P, 16 GB RAM baseline, 3392x2400)"
+kit = "opd2511"
 
 [userdata]
-# Replace with the actual GPT entry named "unixnu" on your OPD2512 (256 GB / 512 GB UFS 4.1).
-# Kept at 0 until Phase 0/5 partitioning is verified on target OPD2512 hardware.
+# Replace with the actual GPT entry named "unixnu" on your OPD2511 (256 GB / 512 GB UFS 4.1).
+# Kept at 0 until Phase 0/5 partitioning is verified on target OPD2511 hardware.
 first_lba = 0
 last_lba = 0
 lba_bytes = 4096
 
 [components]
-# Inherited from sister device OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@319bb6c).
+# Inherited from sister device OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@f77b02b).
 include = [
   "ArmDTPlatform",
   "ArmCpu",
@@ -33,7 +33,7 @@ include = [
 ]
 
 [kernel]
-defconfig = "opd2512_macos_defconfig"
+defconfig = "opd2511_macos_defconfig"
 config_fragments = ["arch:configs/common.config", "soc:configs/sm8850.config", "os:configs/macos.config"]
 patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu-12377/series"]
 archives = [
@@ -58,13 +58,13 @@ extra_args = [
 ]
 
 [device_tree]
-source = "device:dts/opd2512.dts"
+source = "device:dts/opd2511.dts"
 include_dirs = ["soc:dts"]
 
 [firmware]
-config = "opd2512"
-dsc = "Platforms/OPPO/opd2512Pkg/opd2512.dsc"
-fd = "Build/opd2512Pkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+config = "opd2511"
+dsc = "Platforms/OPPO/opd2511Pkg/opd2511.dsc"
+fd = "Build/opd2511Pkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 submodules = [
   "Common/Mu",
   "Common/Mu_OEM_Sample",
@@ -91,8 +91,8 @@ packages = [
 ENABLE_SECUREBOOT = "0"
 MEMORY_PROTECTION = "TRUE"
 SHIP_MODE = "FALSE"
-DEVICE_MODEL = "opd2512"
-BUILDID_STRING = "opd2512-macos"
+DEVICE_MODEL = "opd2511"
+BUILDID_STRING = "opd2511-macos"
 OPD2513_UFS_AUTOREBOOT = "0"
 OPD2513_WDT_SELFTEST = "1"
 
@@ -109,7 +109,7 @@ vmm-present = 1
 kernel-ctrr-to-be-enabled = 0
 
 [payload]
-volume = "OPD2512ESP"
+volume = "OPD2511ESP"
 size_mib = 200
 timeout = 1
 loader = "firmware"
@@ -134,7 +134,7 @@ kernel_args = [
   "interrupt-masked-debug-mode=0",
   "sched_preemption_disable_debug_mode=0",
   "opd2513-panic-reboot=1",
-  # Keep SuperVOOC worker off until OPD2512 charging IC / OVP / OCP / WCD939x wiring is verified from live.dts.
+  # Keep SuperVOOC worker off until OPD2511 charging IC / OVP / OCP / WCD939x wiring is verified from live.dts.
   "svooc=0",
 ]
 
@@ -146,7 +146,7 @@ owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 loader_inputs = true
 owned_memory_outside_ranges = 64
-# Fixed Low-DDR DMA arenas used by inherited iceland board drivers (verify against OPD2512 live.dts)
+# Fixed Low-DDR DMA arenas used by inherited iceland board drivers (verify against OPD2511 live.dts)
 owned_memory_outside_reserved = [
   "0xac000000:0x00100000", # IcelandAudioProbe kLowDmaPa (64 KiB 32-bit DMA)
   "0xb0000000:0x08000000", # IcelandWifiRuntime kWifiDmaPa (128 MiB Peach DMA arena)
@@ -168,4 +168,4 @@ trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,A
 unixnu = "../UniXNU"
 
 [package.defconfig]
-"macos-27.3-26C5035r" = "opd2512_macos_defconfig"
+"macos-27.3-26C5035r" = "opd2511_macos_defconfig"

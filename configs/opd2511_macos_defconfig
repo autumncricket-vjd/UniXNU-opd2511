@@ -1,5 +1,5 @@
-# OPPO Pad 5 Pro (OPD2512, SM8850P) macOS 27.3 (arm64e) defconfig
-# Inherited from sister device OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@319bb6c).
+# OPPO Pad 5 Pro CN (OPD2511, SM8850P) macOS 27.3 (arm64e) defconfig
+# Inherited from sister device OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@f77b02b). Global variant: OPD2512.
 CONFIG_XNU_BUILD_ARCHIVES=y
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 CONFIG_XNU_SOURCE_CORECRYPTO14=y
@@ -24,7 +24,7 @@ CONFIG_XNU_OWNER_CACHE_STARTUP=y
 CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_MOUNT=y
-# Replace with the APFS Volume UUID of your own OPD2512 data.dbr seed before booting.
+# Replace with the APFS Volume UUID of your own OPD2511 data.dbr seed before booting.
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="00000000-0000-0000-0000-000000000000"
 # 3392x2400 GOP NativeLegacyDisplay + AppleKeyStoreState + SoftwareAES
 CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
