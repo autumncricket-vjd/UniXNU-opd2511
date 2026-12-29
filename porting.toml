@@ -10,19 +10,21 @@ summary = "OPPO Pad 5 Pro (OPD2512, SM8850P, 13.2\" 3392x2400 LCD, Adreno 840, U
 id = "configuration"
 status = "implemented"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "RamBlock", "VerifiedRoot", "ArmSmmu4K"]
-paths = ["board.toml", "feeds.toml", "local.toml.example", "configs/**", ".gitignore", ".github/**"]
+paths = ["board.toml", "feeds.toml", "local.toml.example", "LICENSE", "configs/**", ".gitignore", ".github/**"]
 inputs = ["Sister baseline OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@319bb6c); target hardware is OPPO Pad 5 Pro (OPD2512, SM8850P, 8/12/16 GB RAM, 256/512 GB UFS 4.1)."]
 configuration = ["Format 2 board.toml (name=opd2512, kit=opd2512, os_profile=macos-27.3-26C5035r, volume=OPD2512ESP, svooc=0 safety default), configs/opd2512_macos_defconfig (placeholder data UUID), dts/opd2512.dts, feeds.toml (local sm8850), local.toml.example, and porting-record CI workflow."]
 procedure = ["./unixnu defconfig opd2512_macos_defconfig -D ../UniXNU-opd2512 && ./unixnu fetch -D ../UniXNU-opd2512 && ./unixnu status --json -D ../UniXNU-opd2512 && ./unixnu tree -D ../UniXNU-opd2512"]
 findings = [
   "2026-12-29: Created standalone UniXNU-opd2512 repository (Option B) from UniXNU-iceland@319bb6c with upstream remote preserved for conflict-free driver sync.",
   "2026-12-29: Left shared package/, patches/xnu-12377/, and scripts/ filenames unchanged for clean git merge upstream/main; set userdata LBAs to 0, data UUID to placeholder, and svooc=0 until real OPD2512 Phase 0 capture completes.",
+  "2026-12-29: Added BSD-2-Clause-Patent LICENSE, CHANGELOG.md, standard templates/package.sh as scripts/package.sh, .github/workflows/package.yml, and cellular not-applicable area per UniXNU community guidelines.",
 ]
 completion = ["All source pins resolve; every selected component has a record; status reflects OPPO Pad 5 Pro (OPD2512); repository stays strictly source-only."]
 limits = ["SoC feed points to local ../UniXNU-sm8850-common until published; OPD2512 Phase 0 hardware dump and bootloader unlock verification are pending."]
 next_action = ["Verify OPD2512 bootloader unlock status, collect Phase 0 live.dts / iomem / GPT / EL0 PAC baseline, and pin UniXNU-sm8850-common once published."]
 evidence = [
   { kind = "source", reference = "board.toml", result = "Format 2 OPPO Pad 5 Pro (OPD2512) board configuration inheriting UniXNU-iceland@319bb6c drivers with svooc=0 safety default." },
+  { kind = "source", reference = "LICENSE", result = "Verbatim UniXNU BSD-2-Clause-Patent license." },
   { kind = "source", reference = "configs/opd2512_macos_defconfig", result = "macOS 27.3 arm64e defconfig with placeholder APFS Data UUID for OPD2512." },
   { kind = "source", reference = "local.toml.example", result = "Format 2 local override template pointing sm8850 to ../UniXNU-sm8850-common." },
 ]
@@ -180,6 +182,22 @@ evidence = [
 ]
 
 [[area]]
+id = "cellular"
+status = "not-applicable"
+components = []
+paths = ["dts/opd2512.dts"]
+inputs = ["None (Wi-Fi-only tablet)."]
+configuration = ["No cellular modem configuration or driver is selected."]
+procedure = ["No modem bring-up applies to OPD2512."]
+findings = [
+  "2026-12-29: OPPO Pad 5 Pro (OPD2512) is a Wi-Fi-only tablet without a cellular modem.",
+]
+completion = ["Not applicable unless a cellular hardware variant is introduced."]
+limits = ["Not applicable: OPPO Pad 5 Pro (OPD2512) has no cellular modem hardware."]
+next_action = ["None."]
+evidence = []
+
+[[area]]
 id = "audio"
 status = "implemented"
 components = []
@@ -221,18 +239,21 @@ evidence = [
 id = "packaging"
 status = "implemented"
 components = ["XnuPrelink", "SoftwareAES", "AppleKeyStoreState"]
-paths = ["patches/**", "package/KeyStoreProbe.cpp", "package/SoftwareAesProbe.cpp", "package/software-aes-26C5035r.json"]
+paths = ["patches/**", "scripts/package.sh", "package/KeyStoreProbe.cpp", "package/SoftwareAesProbe.cpp", "package/software-aes-26C5035r.json"]
 inputs = ["Upstream macos-27.3-26C5035r profile (Mac17,11 / k114cap), bootimg v4, OPD2512ESP payload volume, user-supplied OPD2512 data.dbr."]
 configuration = ["board.toml [payload], [payload.adt], [payload.runtime]; inherited patches/xnu-12377/series; KeyStoreProbe and SoftwareAesProbe."]
-procedure = ["./unixnu build kernel -D ../UniXNU-opd2512 && ./unixnu build package -D ../UniXNU-opd2512 && ./unixnu build payload -D ../UniXNU-opd2512 && ./unixnu bootimg --uefi ../uefi-opd2512 -D ../UniXNU-opd2512"]
+procedure = ["scripts/package.sh --check --os macos-27.3-26C5035r", "./unixnu build kernel -D ../UniXNU-opd2512 && ./unixnu build package -D ../UniXNU-opd2512 && ./unixnu build payload -D ../UniXNU-opd2512 && ./unixnu bootimg --uefi ../uefi-opd2512 -D ../UniXNU-opd2512"]
 findings = [
   "2026-12-29: Renamed payload volume to OPD2512ESP and title to UniXNU macOS (OPPO Pad 5 Pro) while keeping patches/xnu-12377/ unchanged for clean upstream sync.",
+  "2026-12-29: Added mandatory verbatim scripts/package.sh from UniXNU/templates/package.sh and .github/workflows/package.yml referencing zhangxucheng018/uefi-opd2512 (branch opd2512).",
 ]
 completion = ["Kernel, package, firmware, payload, and boot image build cleanly with OPD2512-specific inputs and zero committed binaries."]
 limits = ["End-to-end OPD2512 bootimg build awaits real OPD2512 DTB, data.dbr, and firmware blobs."]
 next_action = ["Supply OPD2512 Phase 0 DTB, firmware blobs, and data.dbr, then run a full package/bootimg build."]
 evidence = [
   { kind = "source", reference = "patches/xnu-12377/series", result = "Inherited ordered SM8850P XNU 12377 patch series." },
+  { kind = "source", reference = "scripts/package.sh", result = "Verbatim copy of UniXNU/templates/package.sh." },
+  { kind = "source", reference = ".github/workflows/package.yml", result = "Standard UniXNU package workflow pointing to zhangxucheng018/uefi-opd2512." },
   { kind = "source", reference = "board.toml", result = "OPD2512ESP payload and macOS 27.3 runtime configuration." },
 ]
 

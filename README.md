@@ -57,7 +57,13 @@ cd ../UniXNU
 python3 scripts/porting-record.py check --device ../UniXNU-opd2512
 ```
 
-参考文档：[UniXNU 设备仓库规范](https://unixnu.com/zh/porting/device-repository) · [移植记录规范](https://unixnu.com/zh/porting/records) · [构建与启动](https://unixnu.com/zh/building)
+参考文档：[UniXNU 设备仓库规范](https://unixnu.com/zh/porting/device-repository) · [移植记录规范](https://unixnu.com/zh/porting/records) · [打包脚本规范](https://unixnu.com/zh/porting/packaging) · [构建与启动](https://unixnu.com/zh/building) · [UniXNU/LLM-Docs](https://github.com/UniXNU/LLM-Docs)
+
+### 打包脚本与许可协议
+
+- 标准打包入口：[`scripts/package.sh`](scripts/package.sh)（原样拷贝自 `UniXNU/templates/package.sh`，支持 `scripts/package.sh --check --os macos-27.3-26C5035r`）及工作流 [`.github/workflows/package.yml`](.github/workflows/package.yml)。
+- 许可协议：[`BSD-2-Clause-Patent`](LICENSE)。
+- 安全反馈：涉及 trust cache、代码签名或启动策略的安全缺陷请私下联系维护者，勿提交公开 Issue。
 
 ---
 
@@ -100,4 +106,10 @@ cd ../UniXNU
 python3 scripts/porting-record.py check --device ../UniXNU-opd2512
 ```
 
-Documentation: [Device repository](https://unixnu.com/porting/device-repository) · [Porting records](https://unixnu.com/porting/records) · [Building](https://unixnu.com/building)
+Documentation: [Device repository](https://unixnu.com/porting/device-repository) · [Porting records](https://unixnu.com/porting/records) · [Packaging](https://unixnu.com/porting/packaging) · [Building](https://unixnu.com/building) · [UniXNU/LLM-Docs](https://github.com/UniXNU/LLM-Docs)
+
+### Packaging & License
+
+- Standard packaging entry point: [`scripts/package.sh`](scripts/package.sh) (verbatim copy of `UniXNU/templates/package.sh`) and [`.github/workflows/package.yml`](.github/workflows/package.yml).
+- License: [`BSD-2-Clause-Patent`](LICENSE).
+- Security: report trust cache, code signing, or boot policy defects privately rather than opening a public issue.

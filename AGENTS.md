@@ -9,6 +9,12 @@
   - `board.toml` 默认包含 `svooc=0`；在核实 `OPD2512` 实机充电泵、OVP/OCP 阈值与 `WCD939x` 接线前不得开启 SuperVOOC 充电泵写入。
   - 实机刷写/测试前必须确认 Bootloader 解锁状态与活跃 A/B 槽位备份。
 - **严禁提交二进制**：所有闭源固件、IPSW、DMG、AEA、kernelcache、`data.dbr`、编译产物与备份必须保留在 Git 之外。
+- **社区规范与必读文档**：
+  - 修改前请阅读 [UniXNU 贡献与仓库规范](https://unixnu.com/zh/contributing/repository)、[设备仓库规范](https://unixnu.com/zh/porting/device-repository)、[移植记录规范](https://unixnu.com/zh/porting/records)、[打包脚本规范](https://unixnu.com/zh/porting/packaging) 与本仓 [porting.toml](porting.toml) / [CHANGELOG.md](CHANGELOG.md)。
+  - `scripts/package.sh` 为 `UniXNU/templates/package.sh` 原样副本，**严禁手工修改**（板级差异只改 `board.toml`）。
+  - 涉及 GPU/显示改动时须先阅读并同步更新 [UniXNU/LLM-Docs](https://github.com/UniXNU/LLM-Docs)。
+  - 提交信息遵循 `<prefix>(<area>): <subject>`（`feat` / `fix` / `docs` / `build` / `chore`）；安全漏洞（trust cache / 代码签名 / 启动策略）私下报告维护者，勿开公开 Issue。
+  - 代码许可协议：`BSD-2-Clause-Patent`（见 [LICENSE](LICENSE)）。
 
 ## English
 - Target hardware: **OPPO Pad 5 Pro** (`OPD2512`, Qualcomm `SM8850P` / Snapdragon 8 Elite Gen 5, 13.2" `3392×2400`, 8/12/16 GB RAM, 256/512 GB UFS 4.1).
@@ -19,3 +25,9 @@
   - `board.toml` keeps `svooc=0` by default until `OPD2512` charging IC, OVP/OCP, and `WCD939x` wiring are verified from live hardware dumps.
   - Confirm bootloader unlock status and back up stock A/B partitions before flashing or modifying GPT.
 - Keep all proprietary blobs, IPSWs, DMGs, kernelcaches, `data.dbr`, build outputs, and backups strictly outside Git.
+- Community guidelines & required reading:
+  - Read [Repository layout](https://unixnu.com/contributing/repository), [Device repository](https://unixnu.com/porting/device-repository), [Porting records](https://unixnu.com/porting/records), [Packaging](https://unixnu.com/porting/packaging), [porting.toml](porting.toml), and [CHANGELOG.md](CHANGELOG.md) before changing code.
+  - `scripts/package.sh` is a verbatim copy of `UniXNU/templates/package.sh`; never edit it (put board settings in `board.toml`).
+  - For GPU or display work, read and update [UniXNU/LLM-Docs](https://github.com/UniXNU/LLM-Docs) first and cross-link PRs.
+  - Use conventional commit prefixes (`feat(<area>)`, `fix(<area>)`, `docs`, `build(<area>)`, `chore`). Report security issues privately.
+  - License: `BSD-2-Clause-Patent` (see [LICENSE](LICENSE)).
