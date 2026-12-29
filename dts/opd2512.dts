@@ -2,19 +2,16 @@
 /include/ "sm8850.dtsi"
 
 /*
- * OnePlus Pad 3 Pro (OPD2513 / OP6547L1, SM8850P, 16 GB RAM)
+ * OPPO Pad 5 Pro (OPD2512, SM8850P, 16 GB RAM baseline)
  *
- * Verified hardware values from live Phase 0 capture (evidence/phase0/live.dts & iomem.txt):
- *   - Model: Qualcomm Technologies, Inc. Canoe MTP,iceland-O (OPD2513 / OP6547L1)
- *   - RAM: 16 GB (MemTotal 15,792,500 kB; high clean RAM 0x08_c0000000..0x0b_ffdbefff)
- *   - Panel: dual-DSI XN251_P_D_A0024_vid (3392x2400 @ 120 Hz, KTZ8869 backlight)
- *   - Splash FB: cont_splash_region @ 0xfc800000, size 0x2b00000 (43 MiB)
- *   - Touch: novatek,nf_nt36536 on 1a80000.spi (qupv3_4_geni_se@1ac0000)
+ * Initial baseline inherited from sister device OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@319bb6c).
+ * IMPORTANT: Replace memory@, reserved-memory, panel, and peripheral nodes with values verified
+ * from a live OPD2512 Phase 0 dump (/sys/firmware/fdt & /proc/iomem), especially on 8 GB / 12 GB units.
  */
 
 / {
-	model = "OnePlus Pad 3 Pro (OPD2513 / OP6547L1)";
-	compatible = "oneplus,opd2513", "oneplus,iceland", "qcom,canoep-mtp", "qcom,canoep", "qcom,canoe";
+	model = "OPPO Pad 5 Pro (OPD2512)";
+	compatible = "oppo,opd2512", "oneplus,opd2513", "oneplus,iceland", "qcom,canoep-mtp", "qcom,canoep", "qcom,canoe";
 
 	chosen {
 		stdout-path = "/soc@0/serial@a9c000:115200n8";
@@ -36,9 +33,9 @@
 	};
 
 	/*
-	 * High-DDR DRAM span for UniXNU ADT handoff (0x886000000..0xBF0600000;
-	 * 0x880000000..0x885FFFFFF is lcp_dare_region; clean usable RAM in this span is exact 13.50 GiB:
-	 * 0x886000000+662 MiB, 0x8B0000000+100 MiB, 0x8C0000000+13062 MiB).
+	 * Inherited 16 GB High-DDR DRAM span from sister OPD2513 (0x886000000..0xBF0600000;
+	 * 0x880000000..0x885FFFFFF is lcp_dare_region).
+	 * Must be updated for OPD2512 8 GB / 12 GB RAM variants or differing firmware reservations.
 	 */
 	memory@886000000 {
 		device_type = "memory";

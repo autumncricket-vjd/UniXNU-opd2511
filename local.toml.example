@@ -1,0 +1,7 @@
+# Copy this file to local.toml (ignored by Git) for machine-specific source overrides.
+# Example: override the SM8850P SoC source to a local checkout.
+
+[[source]]
+kind = "soc"
+name = "sm8850"
+local = "../UniXNU-sm8850-common"
