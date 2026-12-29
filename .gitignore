@@ -32,6 +32,7 @@ local.toml
 *.jpeg
 *.webp
 *.pdf
+*.icns
 *.pyc
 *.pyo
 .DS_Store

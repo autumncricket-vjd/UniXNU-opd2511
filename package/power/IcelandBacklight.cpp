@@ -20,7 +20,7 @@
 //   - Display sleep (NativeLegacyDisplay setPowerState(0)) and system sleep (kIOMessageSystemWillSleep)
 //     turn both KTZ8869 ICs off while preserving the requested brightness level.
 //   - On system wake (kIOMessageSystemHasPoweredOn), the panel stays dark until the display presents
-//     2 new frames (native_legacy_swapstat copies + flips + latches) or 1500 ms (600 ms blind).
+//     2 latches, or one latch after 100 ms. Retain the no-frame and blind safety limits.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -52,6 +52,12 @@ void iceland_dpu_ubwc_set_op(uint32_t op) __attribute__((weak_import));
 void iceland_dpu_ubwc_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
 void iceland_dpu_dfps_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
 int iceland_dpu_dfps_set(uint32_t hz) __attribute__((weak_import));
+void iceland_dpu_vblank_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+void iceland_dpu_topo_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+void iceland_dpu_ov_stat(char *out, uint32_t out_sz) __attribute__((weak_import));
+int iceland_dpu_ov_enable_set(int en) __attribute__((weak_import));
+extern volatile uint32_t iceland_thermal_unlock __attribute__((weak_import));
+extern volatile uint32_t iceland_perf_mode __attribute__((weak_import));
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_backlight_static_init(void) __asm__("__GLOBAL__sub_I_IcelandBacklight.cpp");
 void iceland_backlight_probe(void);
@@ -106,6 +112,14 @@ uint32_t gWriteCount = 0;
 uint32_t gWriteErrors = 0;
 
 volatile uint64_t gRequest = 0;
+IOTimerEventSource *gKeyTimer = nullptr;
+int gKeySteps = 0;
+// Board control endpoint already used by the logged-in user's panel helper.
+// A short renewable lease enables Dock events only while a listener is present.
+IOService *gSwipeService = nullptr;
+uint64_t gSwipeUntil = 0, gMtpUntil = 0;
+constexpr uint32_t kSwipeMessage = 0xe000f351u;
+constexpr uint32_t kSwipeHello = 0xe000f352u;
 volatile uint32_t gSystemAsleep = 0;
 volatile uint32_t gDisplayOff = 0;
 volatile uint32_t gClamshellDark = 0;
@@ -249,7 +263,7 @@ bool ktzReadState(unsigned idx, uint8_t *id, uint8_t *en, uint32_t *lvl) {
 
 uint32_t shownFrames(bool &counted) {
     counted = (&native_legacy_swapstat != nullptr) && (native_legacy_swapstat[0] != 0u);
-    return counted ? (native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10]) : 0u;
+    return counted ? native_legacy_swapstat[10] : 0u;
 }
 
 bool applyHardwareLevel(uint32_t requested, bool force) {
@@ -321,6 +335,13 @@ class IcelandBacklight : public IOService {
         if (!self) return;
         uint64_t r = __atomic_exchange_n(&gRequest, 0ULL, __ATOMIC_ACQ_REL);
         if (r >> 63) self->beginFade((uint32_t)((r >> 16) & 0xffffu), (uint32_t)(r & 0xffffu));
+        int steps = __atomic_exchange_n(&gKeySteps, 0, __ATOMIC_ACQ_REL);
+        if (steps) {
+            int goal = (int)self->to + (steps > 16 ? 16 : steps < -16 ? -16 : steps) * 210;
+            uint32_t out = goal < 180 ? 180u : goal > (int)kMaxLevel ? kMaxLevel : (uint32_t)goal;
+            self->beginFade(out, 0);
+            self->publishParams(out);
+        }
     }
 
     static void powerFired(OSObject *owner, IOTimerEventSource *) {
@@ -339,7 +360,7 @@ class IcelandBacklight : public IOService {
         const uint64_t ms = ns / NSEC_PER_MSEC;
         const uint32_t baseFrames = __atomic_load_n(&gWakeFrames, __ATOMIC_ACQUIRE);
         if (!lid_backlight_wake_ready(counted, baseFrames, frames, ms)) {
-            sender->setTimeoutMS(20);
+            sender->setTimeoutMS(ms < 150u ? 8u : 20u);
             return;
         }
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
@@ -351,7 +372,7 @@ class IcelandBacklight : public IOService {
         }
         iceland_power_log("[backlight] wake restore after %llu ms (%u new frames%s) -> level=%u\n",
                           (unsigned long long)ms, frames - baseFrames,
-                          counted ? "" : ", blind timeout", self->level);
+                          !counted ? ", blind timeout" : frames == baseFrames ? ", no latch" : "", self->level);
         if (self->published) self->applyCurrent(true);
     }
 
@@ -459,9 +480,12 @@ class IcelandBacklight : public IOService {
                 d->release();
             }
         }
+        setProperty("OPDPogoSwipeVersion", 1ULL, 32);
+        __atomic_store_n(&gSwipeService,static_cast<IOService *>(this),__ATOMIC_RELEASE);
         publishCalibration();
         publishParams(level);
         registerService();
+        __atomic_store_n(&gKeyTimer, reqTimer, __ATOMIC_RELEASE);
         iceland_power_log("[backlight] KTZ8869 published as %s (ctrl=%u): master=%d slave=%d init=%u max=%u\n",
                           imp ? "AppleARMBacklight" : "IcelandBacklight",
                           control, gInitLevel[0], gInitLevel[1], level, kMaxLevel);
@@ -511,6 +535,22 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
+        if (OSNumber *lease=OSDynamicCast(OSNumber,dict->getObject("OPDMtpLease"))) {
+            if (lease->unsigned64BitValue()>1) return kIOReturnBadArgument;
+            uint64_t duration=0;
+            nanoseconds_to_absolutetime(2500ULL*NSEC_PER_MSEC,&duration);
+            __atomic_store_n(&gMtpUntil,lease->unsigned32BitValue()?nowAbs()+duration:0ULL,__ATOMIC_RELEASE);
+            return kIOReturnSuccess;
+        }
+        if (OSNumber *lease = OSDynamicCast(OSNumber, dict->getObject("OPDPogoSwipeLease"))) {
+            uint32_t mode=lease->unsigned32BitValue();
+            if (mode==2u) return messageClients(kSwipeHello);
+            if (mode>1u) return kIOReturnBadArgument;
+            uint64_t ticks=0;
+            nanoseconds_to_absolutetime(2500ULL*NSEC_PER_MSEC,&ticks);
+            __atomic_store_n(&gSwipeUntil,mode ? nowAbs()+ticks : 0ULL,__ATOMIC_RELEASE);
+            return kIOReturnSuccess;
+        }
         if (OSDictionary *ut = OSDynamicCast(OSDictionary, dict->getObject("dpu-ubwc-test"))) {
             if (!iceland_dpu_ubwc_live_test) return kIOReturnUnsupported;
             OSNumber *nVa = OSDynamicCast(OSNumber, ut->getObject("va"));
@@ -570,6 +610,78 @@ public:
             setProperty("dpu-dfps-res", res[0] ? res : "off");
             return kIOReturnSuccess;
         }
+        if (dict->getObject("dpu-vblank-stat")) {
+            char res[256] = {};
+            if (iceland_dpu_vblank_stat) iceland_dpu_vblank_stat(res, sizeof(res));
+            setProperty("dpu-vblank-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-topo-stat")) {
+            char res[384] = {};
+            if (iceland_dpu_topo_stat) iceland_dpu_topo_stat(res, sizeof(res));
+            setProperty("dpu-topo-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (dict->getObject("dpu-layer1-stat")) {
+            char res[256] = {};
+            if (iceland_dpu_ov_stat) iceland_dpu_ov_stat(res, sizeof(res));
+            setProperty("dpu-layer1-res", res[0] ? res : "off");
+            return kIOReturnSuccess;
+        }
+        if (OSObject *oPm = dict->getObject("perf-mode")) {
+            uint32_t val = 1u;
+            if (OSNumber *nPm = OSDynamicCast(OSNumber, oPm)) val = nPm->unsigned32BitValue();
+            else if (OSString *sPm = OSDynamicCast(OSString, oPm)) {
+                const char *c = sPm->getCStringNoCopy();
+                if (c && c[0] >= '0' && c[0] <= '3') val = (uint32_t)(c[0] - '0');
+            }
+            if (val > 3u) val = 3u;
+            if (&iceland_perf_mode != nullptr) {
+                __atomic_store_n(&iceland_perf_mode, val, __ATOMIC_RELEASE);
+                iceland_power_log("[perf] mode=%u\n", val);
+            }
+            if (iceland_dpu_dfps_set) {
+                (void)iceland_dpu_dfps_set((val == 0u) ? 120u : 144u);
+            }
+            // Extreme mode (3) automatically unlocks CPU/GPU soft thermal wall;
+            // switching back to 0/1/2 restores standard thermal wall automatically.
+            if (&iceland_thermal_unlock != nullptr) {
+                const uint32_t tu = (val >= 3u) ? 1u : 0u;
+                __atomic_store_n(&iceland_thermal_unlock, tu, __ATOMIC_RELEASE);
+                setProperty("thermal-unlock-res", tu ? "1" : "0");
+            }
+            char buf[4] = { (char)('0' + val), '\0', '\0', '\0' };
+            setProperty("perf-mode-res", buf);
+            return kIOReturnSuccess;
+        }
+        if (OSObject *oTu = dict->getObject("thermal-unlock")) {
+            uint32_t val = 0u;
+            if (OSNumber *nTu = OSDynamicCast(OSNumber, oTu)) val = nTu->unsigned32BitValue() ? 1u : 0u;
+            else if (OSString *sTu = OSDynamicCast(OSString, oTu)) {
+                const char *c = sTu->getCStringNoCopy();
+                if (c && c[0] == '1') val = 1u;
+            }
+            if (&iceland_thermal_unlock != nullptr) {
+                __atomic_store_n(&iceland_thermal_unlock, val, __ATOMIC_RELEASE);
+                iceland_power_log("[therm] unlock=%u\n", val);
+            }
+            setProperty("thermal-unlock-res", val ? "1" : "0");
+            return kIOReturnSuccess;
+        }
+        if (OSObject *oEn = dict->getObject("dpu-layer1-en")) {
+            int val = -1;
+            if (OSNumber *nEn = OSDynamicCast(OSNumber, oEn)) {
+                val = (int)nEn->unsigned32BitValue();
+            } else if (OSString *sEn = OSDynamicCast(OSString, oEn)) {
+                const char *c = sEn->getCStringNoCopy();
+                if (c && (c[0] == '0' || c[0] == '1') && c[1] == '\0') val = c[0] - '0';
+            }
+            int rc = iceland_dpu_ov_enable_set ? iceland_dpu_ov_enable_set(val) : -1;
+            char res[256] = {};
+            if (iceland_dpu_ov_stat) iceland_dpu_ov_stat(res, sizeof(res));
+            setProperty("dpu-layer1-res", res[0] ? res : "off");
+            return rc == 0 ? kIOReturnSuccess : kIOReturnError;
+        }
         if (OSNumber *nHz = OSDynamicCast(OSNumber, dict->getObject("dpu-dfps-set"))) {
             int rc = iceland_dpu_dfps_set ? iceland_dpu_dfps_set(nHz->unsigned32BitValue()) : -99;
             char res[384] = {};
@@ -621,6 +733,32 @@ const OSMetaClass *IcelandBacklight::getMetaClass() const {
 OSMetaClassConstructorInit(IcelandBacklight, IOService, )
 OSDefineDefaultStructors(IcelandBacklight, IOService)
 
+extern "C" bool iceland_backlight_is_dark(void);
+extern "C" bool iceland_backlight_is_dark(void) {
+    return __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gClamshellDark, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool iceland_swipe_ready(void) {
+    return mach_absolute_time()<__atomic_load_n(&gSwipeUntil,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gSystemAsleep,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gDisplayOff,__ATOMIC_ACQUIRE);
+}
+extern "C" void iceland_swipe_send(uint32_t value) {
+    IOService *service=__atomic_load_n(&gSwipeService,__ATOMIC_ACQUIRE);
+    uint64_t word=value;
+    if (service) service->messageClients(kSwipeMessage,&word,sizeof(word));
+}
+
+// Keep KTZ bus access on the backlight work loop, outside the UART parser.
+extern "C" void iceland_backlight_step(int step) {
+    IOTimerEventSource *timer = __atomic_load_n(&gKeyTimer, __ATOMIC_ACQUIRE);
+    if (!timer || (step != -1 && step != 1)) return;
+    __atomic_fetch_add(&gKeySteps, step, __ATOMIC_ACQ_REL);
+    timer->setTimeoutUS(1);
+}
+
 extern "C" void iceland_backlight_sleep(bool dark) {
     if (!gTlmmVa) return;
     if (dark) {
@@ -660,7 +798,7 @@ extern "C" void iceland_backlight_display_power(bool on) {
     if (prev == off) return;
     iceland_power_log("[backlight] display power -> %s (asleep=%u)\n",
                       on ? "ON" : "OFF", __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE));
-    // If system wake is still waiting for 2 frames, let wakeTimer bring the panel up cleanly.
+    // If system wake is still waiting for confirmed scanout, let wakeTimer bring the panel up cleanly.
     if (on && __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE)) return;
     if (IOTimerEventSource *timer = gPowerTimer) {
         timer->setTimeoutUS(1);
@@ -697,4 +835,8 @@ extern "C" void iceland_backlight_probe(void) {
         return;
     }
     bl->release();
+}
+
+extern "C" bool iceland_mtp_lease(void) {
+    return mach_absolute_time() < __atomic_load_n(&gMtpUntil,__ATOMIC_ACQUIRE);
 }

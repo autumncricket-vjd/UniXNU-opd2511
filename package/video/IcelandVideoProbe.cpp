@@ -142,7 +142,7 @@ struct TablePages {
         IOBufferMemoryDescriptor *page = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            4096, (self->limit - 1) & ~UINT64_C(4095));
+            4096, (self->limit - 1) & ~static_cast<uint64_t>(PAGE_MASK));
         if (!page) return 1;
         if (page->prepare() != kIOReturnSuccess) { page->release(); return 1; }
         IOByteCount length = 0;
@@ -373,7 +373,7 @@ int loadFirmwareImage() {
         meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task,
             static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-            bytes, 0xfffffffffffff000ULL);
+            bytes, ~static_cast<uint64_t>(PAGE_MASK));
         if (!meta || meta->prepare() != kIOReturnSuccess) rc = -ENOMEM;
     }
     if (!rc) {
@@ -806,7 +806,7 @@ bool start() {
     {
         IOBufferMemoryDescriptor *memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
             kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), region,
-            ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~UINT64_C(4095));
+            ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~static_cast<uint64_t>(PAGE_MASK));
         if (!memory || memory->prepare() != kIOReturnSuccess) {
             if (memory) memory->release();
             fail(StQueues, -ENOMEM);
@@ -908,7 +908,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b) {
         ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
               static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPageable), bytes, 4096)
         : IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-              static_cast<IOOptionBits>(kIODirectionInOut), bytes, (limit - 1) & ~UINT64_C(4095));
+              static_cast<IOOptionBits>(kIODirectionInOut), bytes, (limit - 1) & ~static_cast<uint64_t>(PAGE_MASK));
     const auto refused = [&](int step, int result) {
         native_video_alloc[0] = native_video_alloc[0] + 1;
         native_video_alloc[1] = static_cast<int32_t>(bytes >> 12);

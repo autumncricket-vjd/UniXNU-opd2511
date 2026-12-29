@@ -34,7 +34,7 @@ enum : uint32_t {
     RingCacheFlush7 = 0x32,
     RingCacheInvalidate7 = 0x33,
     RingWaitForIdle = 0x26,
-    RingPrologueWords = 11,
+    RingPrologueWords = 9,
     RingResetContextState = 0x1f,
     RingResetAll = 0xf,
     RingLrzFlushInvalidate = 0x26,
@@ -43,7 +43,7 @@ enum : uint32_t {
     RingPerfctrSramInitStatus = 0x019f, /* A8XX RBBM_PERFCTR_SRAM_INIT_STATUS */
     RingWaitRegMem = 0x3c,
     RingWaitWriteEq = 3,
-    RingResetWords = 26,
+    RingResetWords = 28,
     RingSmmuTableUpdate = 0x53,
     RingTableWords = 7,
     RingMemWrite = 0x3d,
@@ -209,9 +209,10 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(n)n=packet(words,n,RingFenceOpcode,&invalidate,1);
         const uint32_t sram[6]={RingWaitWriteEq,RingPerfctrSramInitStatus,0,1,1,0};
         if(n)n=packet(words,n,RingWaitRegMem,sram,6);
+        const uint32_t flush=RingCacheFlush7;
+        if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
     }
-    const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
-    if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
+    const uint32_t invalidate7=RingCacheInvalidate7;
     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
     if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);

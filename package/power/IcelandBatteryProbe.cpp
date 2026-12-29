@@ -45,11 +45,6 @@ void iceland_dp_pan(const uint8_t *data, uint32_t len) __attribute__((weak_impor
 void iceland_battmgr_release_otg(void);
 void iceland_battmgr_notify_cable(bool connected, bool host_source, bool partner_dfp);
 int iceland_battmgr_otg_status(void);
-extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
-extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
-extern volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
-extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
-extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
 int iceland_battmgr_otg_boost_status(void);
 int iceland_battmgr_oem_set_sync(uint32_t prop, uint32_t val, int32_t *out_rc);
 int iceland_battmgr_get_live_state(int *out_soc, int *out_vbat_mv, int *out_ibat_ma,
@@ -60,6 +55,12 @@ void iceland_battmgr_prepare_sleep_fastcharge(void);
 void iceland_cpu_telemetry(uint32_t out[8]) __attribute__((weak_import));
 void iceland_gpu_telemetry(uint32_t out[6]) __attribute__((weak_import));
 void iceland_video_telemetry(uint32_t out[8]) __attribute__((weak_import));
+extern volatile uint32_t iceland_thermal_unlock __attribute__((weak_import));
+extern volatile uint32_t iceland_perf_mode __attribute__((weak_import));
+extern volatile uint64_t armcpu_psci_idle_entries[8] __attribute__((weak_import));
+extern volatile uint32_t armcpu_psci_idle_fails[8] __attribute__((weak_import));
+extern volatile uint32_t armcpu_sleep_psci_entries __attribute__((weak_import));
+extern volatile uint32_t armcpu_sleep_psci_depth __attribute__((weak_import));
 
 struct IcelandSuperVoocTelemetry {
     uint8_t  probed;
@@ -1167,11 +1168,6 @@ public:
         setNum("SoccpFccRc", __atomic_load_n(&gLastFccRc, __ATOMIC_ACQUIRE));
         setNum("SoccpPpsRc", __atomic_load_n(&gLastPpsRc, __ATOMIC_ACQUIRE));
         setNum("SoccpVoocEnRc", __atomic_load_n(&gLastVoocRc, __ATOMIC_ACQUIRE));
-        setNum("FairPlayVmmHideHits", &native_vmm_hide_hits ? __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAes0x899Uses", &native_aes_fairplay_key_uses ? __atomic_load_n(&native_aes_fairplay_key_uses, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAes0x8a4Uses", &native_aes_nonce_key_uses ? __atomic_load_n(&native_aes_nonce_key_uses, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAesUnsupUses", &native_aes_unsupported_key ? __atomic_load_n(&native_aes_unsupported_key, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAesLastUnsupSel", &native_aes_last_unsupported_selector ? __atomic_load_n(&native_aes_last_unsupported_selector, __ATOMIC_RELAXED) : 0);
 
         if (hasSv) {
             setNum("SuperVOOCMasterId", sv.master_id);
@@ -1251,6 +1247,24 @@ public:
             putU32("VpuSuspends",   vt[5]);
             putU32("VpuResolution", vt[6]);
             putU32("VpuErrors",     vt[7]);
+        }
+        putU32("ThermalUnlock", (&iceland_thermal_unlock != nullptr)
+            ? __atomic_load_n(&iceland_thermal_unlock, __ATOMIC_ACQUIRE) : 0u);
+        putU32("PerfMode", (&iceland_perf_mode != nullptr)
+            ? __atomic_load_n(&iceland_perf_mode, __ATOMIC_ACQUIRE) : 1u);
+        if (&armcpu_psci_idle_entries != nullptr) {
+            uint64_t tot = 0;
+            uint32_t fails = 0;
+            for (unsigned c = 0; c < 8u; ++c) {
+                tot += armcpu_psci_idle_entries[c];
+                if (&armcpu_psci_idle_fails != nullptr) fails += armcpu_psci_idle_fails[c];
+            }
+            putU32("PsciIdleTotal", (uint32_t)(tot > 0xffffffffULL ? 0xffffffffULL : tot));
+            putU32("PsciIdleFails", fails);
+        }
+        if (&armcpu_sleep_psci_entries != nullptr) {
+            putU32("SleepPsciEntries", armcpu_sleep_psci_entries);
+            if (&armcpu_sleep_psci_depth != nullptr) putU32("SleepPsciDepth", armcpu_sleep_psci_depth);
         }
     }
 };

@@ -22,6 +22,8 @@
 #include <string.h>
 
 extern "C" {
+volatile uint32_t iceland_thermal_unlock = 0u;
+volatile uint32_t iceland_perf_mode = 1u; // 0=省电(PowerSave), 1=均衡(Balanced), 2=性能(Performance), 3=极致(Extreme)
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void iceland_cpufreq_probe(void);
 void iceland_cpufreq_sleep(bool entering);
@@ -42,6 +44,7 @@ extern void processor_cpu_load_info(void *processor, uint32_t ticks[4]) __attrib
 
 namespace {
 volatile uint64_t gBootBoostUntilNs = 0;
+volatile uint64_t gBootCapUntilNs = 0;
 volatile uint64_t gInputBoostUntilNs = 0;
 volatile uint64_t gGpuLightUntilNs = 0;
 volatile uint64_t gGpuHeavyUntilNs = 0;
@@ -84,9 +87,9 @@ constexpr uint32_t kFcDbSet       = 0xfu;
 // up to 104.0 C while keeping strict battery thermal caps (40.5 / 42.5 / 44.5 C) intact.
 constexpr uint64_t kTsensBase[2]  = { 0x0c22a000ULL, 0x0c22c000ULL };
 constexpr uint32_t kTsensCount[2] = { 12u, 4u };
-constexpr int32_t  kHotDeci       = 920;   // 92.0 C: gentle step-down to high sustained floor (~3.05 / 3.70 GHz)
-constexpr int32_t  kCoolDeci      = 840;   // 84.0 C: responsive climb back up (+2 levels / 500 ms)
-constexpr int32_t  kTooHotDeci    = 980;   // 98.0 C: staged step-down to warm sustained floor (~2.68 / 3.25 GHz) + 2 s hold
+constexpr int32_t  kHotDeci       = 980;   // 98.0 C: gentle step-down to high sustained floor (~3.05 / 3.70 GHz)
+constexpr int32_t  kCoolDeci      = 930;   // 93.0 C: responsive climb back up (+2 levels / 500 ms)
+constexpr int32_t  kTooHotDeci    = 1010;  // 101.0 C: staged step-down to warm sustained floor (~2.68 / 3.25 GHz) + 1 s hold
 constexpr int32_t  kEmergDeci     = 1040;  // 104.0 C: emergency die clamp just below 105 C tj_cfg (battery >=44.5 C still hard-clamps)
 
 // Standard ARM SCMI shared memory layout (DEN0056)
@@ -362,20 +365,22 @@ void cpufreqWorker(void *arg, wait_result_t) {
                           maxOppKHz / 1000u, maxOppPerf, domMult,
                           curLevel, toMHz(curLevel), bestPerf, toMHz(bestPerf));
 
-        if (mode >= 2u && bestPerf > 0u && bestPerf != curLevel) {
-            bool usedFc = fcSetLevel(d, bestPerf);
+        const uint32_t initPerf = (bestPerf * ((d == 0u) ? 58u : 48u) + 50u) / 100u;
+        const uint32_t probePerf = initPerf ? initPerf : bestPerf;
+        if (mode >= 2u && probePerf > 0u && probePerf != curLevel) {
+            bool usedFc = fcSetLevel(d, probePerf);
             int setRc = 0;
             if (!usedFc) {
-                uint32_t setArgs[2] = { d, bestPerf };
+                uint32_t setArgs[2] = { d, probePerf };
                 setRc = scmiXfer(ctx, kProtoPerf, kPerfLevelSet, setArgs, 2, rx, 20, &rxN);
             }
             IOSleep(20);
             uint32_t afterLevel = 0;
             (void)scmiXfer(ctx, kProtoPerf, kPerfLevelGet, &domArg, 1, rx, 20, &rxN);
             if (rxN >= 1) afterLevel = rx[0];
-            domCur[d] = afterLevel ? afterLevel : bestPerf;
+            domCur[d] = afterLevel ? afterLevel : probePerf;
             iceland_power_log("[cpufreq] dom%u %s=%u(%uMHz) rc=%d -> now=%u(%uMHz) t=%d.%dC\n",
-                              d, usedFc ? "fc_set" : "set", bestPerf, toMHz(bestPerf), setRc,
+                              d, usedFc ? "fc_set" : "set", probePerf, toMHz(probePerf), setRc,
                               afterLevel, toMHz(afterLevel),
                               readDomainTempDeci(d) / 10, (readDomainTempDeci(d) < 0 ? -readDomainTempDeci(d) : readDomainTempDeci(d)) % 10);
         }
@@ -409,12 +414,20 @@ void cpufreqWorker(void *arg, wait_result_t) {
             pctLvl(0, 74u),
             pctLvl(1, 74u),
         };
-        const uint32_t inputFloor[2]    = { pctLvl(0, 78u), pctLvl(1, 65u) };
-        const uint32_t gpuLightFloor[2] = { pctLvl(0, 62u), pctLvl(1, 40u) };
-        const uint32_t gpuHeavyFloor[2] = { pctLvl(0, 82u), pctLvl(1, 78u) };
-        const uint32_t wakeCapLvl[2]    = { pctLvl(0, 74u), pctLvl(1, 62u) }; // 5 s post-wake efficiency cap (~2.7 GHz)
-        const uint32_t bootCapLvl[2]    = { pctLvl(0, 82u), pctLvl(1, 74u) }; // fast yet cool boot (~2.96 / 3.21 GHz)
-        const uint32_t lpmCapLvl[2]     = { pctLvl(0, 62u), pctLvl(1, 52u) }; // ~2.2 GHz on both clusters under Low Power Mode
+        const uint32_t inputFloorLpm[2]  = { pctLvl(0, 40u), pctLvl(1, 24u) }; // ~1.45 / 1.05 GHz ultra-low-power touch boost
+        const uint32_t inputFloorBal[2]  = { pctLvl(0, 52u), pctLvl(1, 40u) }; // ~1.89 / 1.76 GHz cool SVS 144Hz touch
+        const uint32_t inputFloorPerf[2] = { pctLvl(0, 80u), pctLvl(1, 72u) }; // ~2.90 / 3.17 GHz snappy performance touch (unchanged)
+        const uint32_t inputFloorMax[2]  = { pctLvl(0, 78u), pctLvl(1, 65u) }; // Extreme mode unchanged
+        const uint32_t gpuLightBal[2]    = { pctLvl(0, 44u), pctLvl(1, 26u) };
+        const uint32_t gpuLightPerf[2]   = { pctLvl(0, 56u), pctLvl(1, 36u) }; // Performance mode unchanged
+        const uint32_t gpuLightLpm[2]    = { pctLvl(0, 34u), pctLvl(1, 18u) };
+        const uint32_t gpuHeavyBal[2]    = { pctLvl(0, 68u), pctLvl(1, 60u) };
+        const uint32_t gpuHeavyPerf[2]   = { pctLvl(0, 85u), pctLvl(1, 82u) }; // Performance mode unchanged
+        const uint32_t wakeCapLvl[2]     = { pctLvl(0, 56u), pctLvl(1, 44u) }; // 5 s post-wake Balanced cap (~2.0 / 1.9 GHz)
+        const uint32_t wakeCapLpm[2]     = { pctLvl(0, 42u), pctLvl(1, 30u) }; // 5 s post-wake PowerSave cap (~1.5 / 1.3 GHz)
+        const uint32_t bootCapLvl[2]     = { pctLvl(0, 58u), pctLvl(1, 48u) }; // cool boot ceiling (~2.10 / 2.11 GHz)
+        const uint32_t bootFloorLvl[2]   = { pctLvl(0, 38u), pctLvl(1, 28u) }; // moderate boot floor (~1.38 / 1.23 GHz)
+        const uint32_t lpmCapLvl[2]      = { pctLvl(0, 58u), pctLvl(1, 48u) }; // ~2.10 GHz Oryon V3 perf/W knee under PowerSave/LPM
         bool throttled[2] = { false, false };
         uint32_t downHold[2] = { 0, 0 };
         uint32_t lastUtil[2] = { 0, 0 };
@@ -481,11 +494,11 @@ void cpufreqWorker(void *arg, wait_result_t) {
             for (unsigned cl = 0; cl < 2u; ++cl) {
                 const uint32_t avg = cnt[cl] ? (sumUtil[cl] / cnt[cl]) : 0u;
                 // A 100%-busy single thread migrating across 2-3 cores within a 40 ms sample window
-                // splits its busy ticks across cores (e.g. maxU=35..50%, sumUtil=95..100%). Use
-                // capped cluster busy sum when sumUtil >= 40% so migrating single-thread workloads
-                // never look like 40% idle and drop cluster clock or LPDDR5X bandwidth!
+                // splits its busy ticks across cores (e.g. maxU=30..50%, sumUtil=95..100%). Require
+                // maxU >= 25% before using cappedSum so 6 light background daemons (~7% each) never
+                // sum to 42% and spike the entire cluster + LPDDR5X bandwidth at idle!
                 const uint32_t cappedSum = (sumUtil[cl] > 100u) ? 100u : sumUtil[cl];
-                if (cappedSum >= 40u) outUtil[cl] = cappedSum;
+                if (cappedSum >= 40u && maxU[cl] >= 25u) outUtil[cl] = cappedSum;
                 else if (maxU[cl] >= 30u) outUtil[cl] = maxU[cl];
                 else if (maxU[cl] >= 18u) outUtil[cl] = (avg + maxU[cl] * 2u) / 3u;
                 else outUtil[cl] = (avg * 2u + maxU[cl]) / 3u;
@@ -496,8 +509,10 @@ void cpufreqWorker(void *arg, wait_result_t) {
         uint64_t lastTsensNs = 0;
         uint64_t lastThermalUpNs = 0;
         uint64_t lastLogNs = 0;
-        // 25 s boot boost for fast launchd/WindowServer bring-up before entering cool dynamic DVFS.
-        __atomic_store_n(&gBootBoostUntilNs, nowNs() + 25000000000ULL, __ATOMIC_RELEASE);
+        // 10 s moderate boot floor + 75 s cool boot ceiling (~2.10 GHz) so desktop/Chrome login never hits 4.4 GHz / 100 C.
+        const uint64_t bootT0 = nowNs();
+        __atomic_store_n(&gBootBoostUntilNs, bootT0 + 10000000000ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&gBootCapUntilNs,   bootT0 + 75000000000ULL, __ATOMIC_RELEASE);
         for (unsigned d = 0; d < scanDomains; ++d) {
             __atomic_store_n(&gCpuLiveMaxMHz[d], domMHz(d, domTarget[d]), __ATOMIC_RELEASE);
             __atomic_store_n(&gCpuLiveMHz[d], domMHz(d, domCur[d]), __ATOMIC_RELEASE);
@@ -537,13 +552,18 @@ void cpufreqWorker(void *arg, wait_result_t) {
                                 (domCur[0] <= idleLvl[0]) && (domCur[1] <= idleLvl[1]) &&
                                 (lastUtil[0] < 10u) && (lastUtil[1] < 10u);
             if (!wakeFresh) {
+                const uint32_t pmPoll = __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED);
+                const uint32_t pollMs = (pmPoll == 0u && !anyBoost0) ? (atIdle ? 200u : 40u)
+                                      : (pmPoll == 1u && !anyBoost0) ? (atIdle ? 140u : 25u)
+                                      : (atIdle ? 100u : 25u);
                 uint64_t deadline = 0;
-                clock_interval_to_deadline(atIdle ? 100 : 25, NSEC_PER_MSEC, &deadline);
+                clock_interval_to_deadline(pollMs, NSEC_PER_MSEC, &deadline);
                 (void)assert_wait_deadline(event_t(&gBoostWait), THREAD_UNINT, deadline);
                 thread_block(THREAD_CONTINUE_NULL);
             }
             const uint64_t tNs = nowNs();
             const bool bootBoost  = (tNs < __atomic_load_n(&gBootBoostUntilNs, __ATOMIC_ACQUIRE));
+            const bool bootCap    = (tNs < __atomic_load_n(&gBootCapUntilNs, __ATOMIC_ACQUIRE));
             const bool inputBoost = (tNs < __atomic_load_n(&gInputBoostUntilNs, __ATOMIC_ACQUIRE));
             const bool gpuLight   = (tNs < __atomic_load_n(&gGpuLightUntilNs, __ATOMIC_ACQUIRE));
             const bool gpuHeavy   = (tNs < __atomic_load_n(&gGpuHeavyUntilNs, __ATOMIC_ACQUIRE));
@@ -573,6 +593,21 @@ void cpufreqWorker(void *arg, wait_result_t) {
                     __atomic_store_n(&gSocMaxTempDeci, maxT, __ATOMIC_RELEASE);
                 }
                 __atomic_fetch_add(&gCpuTempChecks, 1u, __ATOMIC_RELEASE);
+                const bool thUnlock = (__atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED) != 0u);
+                const uint32_t pMode = __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED);
+                int32_t effEmerg  = kEmergDeci;
+                int32_t effTooHot = kTooHotDeci;
+                int32_t effHot    = kHotDeci;
+                int32_t effCool   = kCoolDeci;
+                if (thUnlock || pMode >= 3u) {
+                    effEmerg = 1045; effTooHot = 1040; effHot = 1035; effCool = 1010;
+                } else if (pMode == 2u) {
+                    effEmerg = 1040; effTooHot = 1010; effHot = 980; effCool = 930;
+                } else if (pMode == 0u) {
+                    effEmerg = 1020; effTooHot = 920; effHot = 860; effCool = 800;
+                } else {
+                    effEmerg = 1040; effTooHot = 980; effHot = 940; effCool = 880;
+                }
                 for (unsigned d = 0; d < scanDomains; ++d) {
                     if (!domTarget[d] || temp[d] <= -1000) continue;
                     uint32_t cap = thermalCap[d];
@@ -582,37 +617,41 @@ void cpufreqWorker(void *arg, wait_result_t) {
                         const uint32_t battEmergMin = (d == 0u) ? 12u : 10u;
                         hotHoldUntilNs[d] = tNs + 4000000000ULL;
                         if (cap > battEmergMin) cap = battEmergMin;
-                    } else if (temp[d] >= kEmergDeci) { // >= 104.0 C die: fast staged clamp (keeps >= ~2.15/2.54 GHz)
+                    } else if (temp[d] >= effEmerg) { // >= 104.0/104.5 C die: fast staged clamp (<105 C tj_cfg)
                         const uint32_t emergMin = (d == 0u) ? 16u : 15u;
-                        hotHoldUntilNs[d] = tNs + 2000000000ULL;
+                        hotHoldUntilNs[d] = tNs + ((thUnlock || pMode >= 3u) ? 500000000ULL : 2000000000ULL);
                         if (cap > emergMin) {
-                            cap = (cap > emergMin + 4u) ? (cap - 4u) : emergMin;
+                            const uint32_t stepDown = (thUnlock || pMode >= 3u) ? 2u : 4u;
+                            cap = (cap > emergMin + stepDown) ? (cap - stepDown) : emergMin;
                         }
-                    } else if (temp[d] >= kTooHotDeci || battT >= 425) { // >= 98 C die or >= 42.5 C battery
-                        hotHoldUntilNs[d] = tNs + 2000000000ULL;
+                    } else if (temp[d] >= effTooHot || battT >= 425) { // >= 101/104 C die or >= 42.5 C battery
+                        hotHoldUntilNs[d] = tNs + ((thUnlock || pMode >= 3u) ? 500000000ULL : 1000000000ULL);
                         if (cap > severeFloor) {
-                            cap = (cap > severeFloor + 2u) ? (cap - 2u) : severeFloor;
+                            const uint32_t stepDown = (thUnlock || pMode >= 3u) ? 1u : 2u;
+                            cap = (cap > severeFloor + stepDown) ? (cap - stepDown) : severeFloor;
                         } else if (allowClimb && cap < severeFloor) {
                             cap = (cap + 1u <= severeFloor) ? (cap + 1u) : severeFloor;
                         }
-                    } else if (temp[d] >= kHotDeci || battT >= 405) { // >= 92 C die or >= 40.5 C battery
+                    } else if (temp[d] >= effHot || battT >= 405) { // >= 92/103.5 C die or >= 40.5 C battery
                         if (cap > floorLvl[d]) {
                             cap = (cap > floorLvl[d] + 1u) ? (cap - 1u) : floorLvl[d];
                         } else if (allowClimb && cap < floorLvl[d]) {
                             cap = (cap + 1u <= floorLvl[d]) ? (cap + 1u) : floorLvl[d];
                         }
-                    } else if (allowClimb && temp[d] <= kCoolDeci && battT < 405 && cap < domTarget[d]) { // <= 84 C & cool battery
+                    } else if (allowClimb && temp[d] <= effCool && battT < 405 && cap < domTarget[d]) {
                         const uint32_t maxRecov = holdActive ? floorLvl[d] : domTarget[d];
+                        const uint32_t climbStep = (thUnlock || pMode >= 3u) ? 4u : 2u;
                         if (cap < maxRecov) {
-                            cap = (cap + 2u <= maxRecov) ? (cap + 2u) : maxRecov;
+                            cap = (cap + climbStep <= maxRecov) ? (cap + climbStep) : maxRecov;
                         }
                     } else if (allowClimb && cap < floorLvl[d] && battT < 425) {
-                        cap = (cap + 2u <= floorLvl[d]) ? (cap + 2u) : floorLvl[d];
+                        const uint32_t climbStep = (thUnlock || pMode >= 3u) ? 4u : 2u;
+                        cap = (cap + climbStep <= floorLvl[d]) ? (cap + climbStep) : floorLvl[d];
                     }
                     if (cap != thermalCap[d]) {
                         thermalCap[d] = cap;
                         bool nowThrot = (cap < domTarget[d]);
-                        if (nowThrot != throttled[d] || temp[d] >= kTooHotDeci) {
+                        if (nowThrot != throttled[d] || temp[d] >= effTooHot) {
                             throttled[d] = nowThrot;
                             iceland_power_log("[cpufreq] thermal dom%u t=%d.%dC -> cap=%u(%uMHz)\n",
                                               d, temp[d] / 10, (temp[d] < 0 ? -temp[d] : temp[d]) % 10,
@@ -622,8 +661,8 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
                 if (&iceland_thermal_update_iopm != nullptr) {
                     uint32_t warn = 0u;
-                    if (maxT >= kEmergDeci || battT >= 445) warn = 10u;
-                    else if (maxT >= kTooHotDeci || battT >= 425) warn = 5u;
+                    if (maxT >= effEmerg || battT >= 445) warn = 10u;
+                    else if (maxT >= effTooHot || battT >= 425) warn = 5u;
                     uint32_t minPct = 100u;
                     for (unsigned d = 0; d < scanDomains; ++d) {
                         if (!domTarget[d]) continue;
@@ -644,40 +683,73 @@ void cpufreqWorker(void *arg, wait_result_t) {
             }
 
             // Compute per-cluster target OPP independently and apply via PDP fast-channel
-            const bool lpmActive = (!bootBoost && &iceland_pm_lpm != nullptr &&
-                                    __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
+            const uint32_t perfMode = __atomic_load_n(&iceland_perf_mode, __ATOMIC_RELAXED);
+            const bool sysLpm = (&iceland_pm_lpm != nullptr &&
+                                 __atomic_load_n(&iceland_pm_lpm, __ATOMIC_RELAXED) != 0u);
+            const bool lpmActive = !bootBoost && (perfMode == 0u || (perfMode == 1u && sysLpm));
+            const bool perfHigh  = (perfMode == 2u);
+            const bool perfMax   = (perfMode >= 3u);
             for (unsigned d = 0; d < scanDomains; ++d) {
                 if (!domTarget[d]) continue;
                 uint32_t effCap = thermalCap[d];
                 if (lpmActive && lpmCapLvl[d] < effCap) effCap = lpmCapLvl[d];
-                if (wakeQuiet && !bootBoost && !gpuHeavy && wakeCapLvl[d] < effCap) effCap = wakeCapLvl[d];
-                if (bootBoost && bootCapLvl[d] < effCap) effCap = bootCapLvl[d];
+                if (wakeQuiet && !bootBoost && !gpuHeavy && !perfHigh && !perfMax) {
+                    const uint32_t wCap = lpmActive ? wakeCapLpm[d] : wakeCapLvl[d];
+                    if (wCap < effCap) effCap = wCap;
+                }
+                if (bootCap && !perfHigh && !perfMax && bootCapLvl[d] < effCap) effCap = bootCapLvl[d];
                 uint32_t floor = idleLvl[d];
-                if (bootBoost) {
-                    floor = effCap;
+                if (bootBoost && !perfHigh && !perfMax) {
+                    floor = bootFloorLvl[d];
+                } else if (perfMax) {
+                    // Extreme mode: keep 2x Prime cluster (d==1) locked at 4.40 GHz for zero SC/Metal dispatch
+                    // ramp latency, while letting idle 6x M-cluster (d==0) relax when <18% busy.
+                    if (d == 1u) floor = effCap;
+                    else if (inputBoost && inputFloorMax[d] > floor) floor = inputFloorMax[d];
+                } else if (lpmActive) {
+                    if (inputBoost && inputFloorLpm[d] > floor) floor = inputFloorLpm[d];
+                    if (gpuLight && gpuLightLpm[d] > floor) floor = gpuLightLpm[d];
+                } else if (perfHigh) {
+                    if (inputBoost && inputFloorPerf[d] > floor) floor = inputFloorPerf[d];
+                    if (gpuLight && gpuLightPerf[d] > floor) floor = gpuLightPerf[d];
+                    if (gpuHeavy && gpuHeavyPerf[d] > floor) floor = gpuHeavyPerf[d];
                 } else {
-                    if (inputBoost && inputFloor[d] > floor) floor = inputFloor[d];
-                    if (gpuLight && gpuLightFloor[d] > floor) floor = gpuLightFloor[d];
-                    if (gpuHeavy && gpuHeavyFloor[d] > floor) floor = gpuHeavyFloor[d];
+                    if (inputBoost && inputFloorBal[d] > floor) floor = inputFloorBal[d];
+                    if (gpuLight && gpuLightBal[d] > floor) floor = gpuLightBal[d];
+                    if (gpuHeavy && gpuHeavyBal[d] > floor) floor = gpuHeavyBal[d];
                 }
                 if (floor > effCap) floor = effCap;
 
                 uint32_t want = floor;
                 const uint32_t curUtil = utilOk ? util[d] : 0u;
                 if (utilOk) {
-                    const uint32_t maxBoostThresh = 28u;
+                    const uint32_t maxBoostThresh = perfMax
+                        ? ((d == 0u) ? 18u : 4u)
+                        : (perfHigh ? ((d == 0u) ? 24u : 16u) : (lpmActive ? 72u : 65u));
                     if (curUtil >= maxBoostThresh) {
                         want = effCap;
                         downHold[d] = 0u;
-                    } else if (curUtil >= 10u) {
-                        // Target ~50% utilization with a responsive ramp base (~1.6-2.0 GHz) so UI/frame
-                        // dispatch waking from 134/169 MHz deep idle never gets trapped at 400 MHz.
-                        const uint32_t rampBase = pctLvl(d, 48u);
-                        uint32_t base = (domCur[d] > rampBase) ? domCur[d] : rampBase;
-                        uint32_t need = (base * curUtil + 34u) / 35u;
-                        if (need < idleLvl[d]) need = idleLvl[d];
-                        if (need > effCap) need = effCap;
-                        if (need > want) want = need;
+                    } else if (curUtil >= (lpmActive ? 18u : (perfMax ? 10u : (perfHigh ? 12u : 15u)))) {
+                        if (perfMax) {
+                            const uint32_t rampBase = pctLvl(d, 48u);
+                            uint32_t base = (domCur[d] > rampBase) ? domCur[d] : rampBase;
+                            uint32_t need = (base * curUtil + 34u) / 35u;
+                            if (need < idleLvl[d]) need = idleLvl[d];
+                            if (need > effCap) need = effCap;
+                            if (need > want) want = need;
+                        } else {
+                            // Smooth proportional OPP curve: PowerSave/Balanced stay in low-voltage SVS/NOM
+                            // range on light/medium bursts while still hitting full effCap on real heavy load.
+                            const uint32_t minPct = perfHigh ? 52u : (lpmActive ? 18u : 24u);
+                            const uint32_t hiPct  = perfHigh ? 92u : (lpmActive ? 50u : 78u);
+                            const uint32_t loUtil = lpmActive ? 18u : (perfHigh ? 12u : 15u);
+                            const uint32_t spanU  = (maxBoostThresh > loUtil) ? (maxBoostThresh - loUtil) : 1u;
+                            const uint32_t pct    = minPct + ((curUtil - loUtil) * (hiPct - minPct)) / spanU;
+                            uint32_t need = pctLvl(d, pct);
+                            if (need < idleLvl[d]) need = idleLvl[d];
+                            if (need > effCap) need = effCap;
+                            if (need > want) want = need;
+                        }
                     }
                 } else if (inputBoost || gpuLight || gpuHeavy) {
                     // Fallback if kernel telemetry symbol unavailable
@@ -685,21 +757,24 @@ void cpufreqWorker(void *arg, wait_result_t) {
                 }
 
                 if (want > effCap) want = effCap;
-                if (gpuHeavy && !bootBoost && __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_RELAXED) >= 930) {
+                if (__atomic_load_n(&iceland_thermal_unlock, __ATOMIC_RELAXED) == 0u &&
+                    !perfHigh && !perfMax &&
+                    gpuHeavy && !bootBoost && __atomic_load_n(&gSocMaxTempDeci, __ATOMIC_RELAXED) >= 930) {
                     const uint32_t gpuFirstCap = (d == 0u) ? 20u : 19u;
                     if (want > gpuFirstCap) want = gpuFirstCap;
                 }
                 if (want < domCur[d]) {
-                    const bool trulyIdle = (!bootBoost && !inputBoost && !gpuHeavy && curUtil < 10u);
-                    // Hold current clock for ~500 ms (20 x 25 ms active ticks) across brief pauses/inter-subtest
-                    // gaps before stepping down cleanly to deep idle, eliminating 134/169 MHz cold-ramp penalties.
-                    const uint32_t holdNeed = trulyIdle ? 16u : 20u;
+                    const bool trulyIdle = (!bootBoost && !inputBoost && !(gpuHeavy && (!perfMax || d == 1u)) && curUtil < (perfMax ? ((d == 0u) ? 10u : 6u) : 10u));
+                    const uint32_t holdNeed = perfMax
+                        ? (trulyIdle ? 24u : 40u)
+                        : (perfHigh ? (trulyIdle ? 18u : 28u) : (lpmActive ? (trulyIdle ? 2u : 4u) : (trulyIdle ? 6u : 12u)));
                     if (++downHold[d] < holdNeed) {
                         want = domCur[d];
                     } else {
                         downHold[d] = 0u;
                         const uint32_t diff = domCur[d] - want;
-                        uint32_t step = trulyIdle ? (diff > 4u ? 4u : diff) : (diff > 4u ? 2u : 1u);
+                        const uint32_t idleStepMax = perfMax ? 4u : (lpmActive ? 8u : (perfHigh ? 4u : 6u));
+                        uint32_t step = trulyIdle ? (diff > idleStepMax ? idleStepMax : diff) : (diff > 4u ? 2u : 1u);
                         want = (domCur[d] > want + step) ? (domCur[d] - step) : want;
                     }
                 } else {

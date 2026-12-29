@@ -127,7 +127,6 @@ kernel_args = [
   "timebase-hz=24000000",
   "timebase-user=1",
   "acm=3",
-  "vmm-hide=appleid",
   "apfs-boot-shim=1",
   "cs-lazy=1",
   "boot-payload-release=1",

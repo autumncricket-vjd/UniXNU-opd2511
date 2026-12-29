@@ -292,14 +292,6 @@ static ShengEthernet *volatile gController;   // the started controller (never s
 bool ShengEthernet::start(IOService *provider)
 {
     if (!radioAddress(address) || !IOEthernetController::start(provider)) return false;
-    // Publish /chosen/mac-address-wifi0 (6-byte OSData) alongside /chosen/mac-address-bluetooth0;
-    // AppleAccount Absinthe NACInit requires IODeviceTree:/chosen/mac-address-wifi0 or aborts with -44006.
-    if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
-        if (chosen->getProperty("mac-address-wifi0") == nullptr) {
-            chosen->setProperty("mac-address-wifi0", address, 6);
-        }
-        chosen->release();
-    }
     OSDictionary *media = OSDictionary::withCapacity(1);
     // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
     IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);

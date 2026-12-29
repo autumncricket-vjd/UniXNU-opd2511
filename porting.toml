@@ -10,7 +10,7 @@ summary = "OPPO Pad 5 Pro (OPD2512, SM8850P, 13.2\" 3392x2400 LCD, Adreno 840, U
 id = "configuration"
 status = "implemented"
 components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "GopFramebuffer", "AppleKeyStoreState", "RamBlock", "VerifiedRoot", "ArmSmmu4K"]
-paths = ["board.toml", "feeds.toml", "local.toml.example", "LICENSE", "configs/**", ".gitignore", ".github/**"]
+paths = ["board.toml", "feeds.toml", "local.toml.example", "LICENSE", "configs/**", "tools/**", ".gitignore", ".github/**"]
 inputs = ["Sister baseline OnePlus Pad 3 Pro (OPD2513 / UniXNU-iceland@319bb6c); target hardware is OPPO Pad 5 Pro (OPD2512, SM8850P, 8/12/16 GB RAM, 256/512 GB UFS 4.1)."]
 configuration = ["Format 2 board.toml (name=opd2512, kit=opd2512, os_profile=macos-27.3-26C5035r, volume=OPD2512ESP, svooc=0 safety default), configs/opd2512_macos_defconfig (placeholder data UUID), dts/opd2512.dts, feeds.toml (local sm8850), local.toml.example, and porting-record CI workflow."]
 procedure = ["./unixnu defconfig opd2512_macos_defconfig -D ../UniXNU-opd2512 && ./unixnu fetch -D ../UniXNU-opd2512 && ./unixnu status --json -D ../UniXNU-opd2512 && ./unixnu tree -D ../UniXNU-opd2512"]
@@ -18,6 +18,7 @@ findings = [
   "2026-12-29: Created standalone UniXNU-opd2512 repository (Option B) from UniXNU-iceland@319bb6c with upstream remote preserved for conflict-free driver sync.",
   "2026-12-29: Left shared package/, patches/xnu-12377/, and scripts/ filenames unchanged for clean git merge upstream/main; set userdata LBAs to 0, data UUID to placeholder, and svooc=0 until real OPD2512 Phase 0 capture completes.",
   "2026-12-29: Added BSD-2-Clause-Patent LICENSE, CHANGELOG.md, standard templates/package.sh as scripts/package.sh, .github/workflows/package.yml, and cellular not-applicable area per UniXNU community guidelines.",
+  "2026-12-29: Synced package/, patches/xnu-12377/ (including iceland-vm16k.patch, removing music-bridge and vmm-hide-appleid), tools/ (source only, skipping 3 binary .icns icons), and .github/workflows/cloud-build.yml from UniXNU/UniXNU-iceland@f77b02b; aligned board.toml (removed vmm-hide=appleid, kept svooc=0) and opd2512_macos_defconfig (ICELAND_VM16K=1).",
 ]
 completion = ["All source pins resolve; every selected component has a record; status reflects OPPO Pad 5 Pro (OPD2512); repository stays strictly source-only."]
 limits = ["SoC feed points to local ../UniXNU-sm8850-common until published; OPD2512 Phase 0 hardware dump and bootloader unlock verification are pending."]
@@ -128,12 +129,13 @@ evidence = [
 id = "input"
 status = "implemented"
 components = []
-paths = ["package/touch/**", "package/usb/**", "package/hid-device-26C5035r.json", "package/usb-xdci-26C5035r.json", "package/usb-xhci-26C5035r.json"]
+paths = ["package/touch/**", "package/pogo/**", "package/usb/**", "package/hid-device-26C5035r.json", "package/usb-xdci-26C5035r.json", "package/usb-xhci-26C5035r.json"]
 inputs = ["Inherited NT36536 SPI touch (FW_NT36536_HUAXING.img) and DWC3 USB-C controller (dwc3@a600000) from UniXNU-iceland@319bb6c."]
 configuration = ["PIO/FIFO QcomGeniSpi + IcelandNvtProtocol + NativeHidInput/NativeHidTouch + IcelandDwc3 (299 AppleUSBXDCI/XHCI PAC bindings)."]
 procedure = ["Verify OPD2512 touch IC, SPI bus/GPIOs, firmware filename, and USB-C controller in live.dts before testing on hardware."]
 findings = [
   "2026-12-29: Inherited touch and USB-C drivers verbatim from UniXNU-iceland@319bb6c; build_touch.py still expects local FW_NT36536_HUAXING.img.",
+  "2026-12-29: Synced package/pogo/** (PR #10 pogo keyboard/trackpad and cover wake) and updated touch/USB sources from UniXNU/UniXNU-iceland@f77b02b; OPD2512 pogo protocol compatibility awaits hardware testing.",
 ]
 completion = ["OPD2512 touch, hardware buttons, and USB-C XDCI/XHCI work cleanly on real hardware."]
 limits = ["Touch IC, panel supplier firmware, and GPIO wiring are not yet verified on real OPD2512 hardware."]
@@ -246,6 +248,7 @@ procedure = ["scripts/package.sh --check --os macos-27.3-26C5035r", "./unixnu bu
 findings = [
   "2026-12-29: Renamed payload volume to OPD2512ESP and title to UniXNU macOS (OPPO Pad 5 Pro) while keeping patches/xnu-12377/ unchanged for clean upstream sync.",
   "2026-12-29: Added mandatory verbatim scripts/package.sh from UniXNU/templates/package.sh and .github/workflows/package.yml referencing zhangxucheng018/uefi-opd2512 (branch opd2512).",
+  "2026-12-29: Synced upstream patches/xnu-12377/ (added iceland-vm16k.patch, removed iceland-music-bridge-inject.patch and iceland-vmm-hide-appleid.patch) from UniXNU/UniXNU-iceland@f77b02b.",
 ]
 completion = ["Kernel, package, firmware, payload, and boot image build cleanly with OPD2512-specific inputs and zero committed binaries."]
 limits = ["End-to-end OPD2512 bootimg build awaits real OPD2512 DTB, data.dbr, and firmware blobs."]
