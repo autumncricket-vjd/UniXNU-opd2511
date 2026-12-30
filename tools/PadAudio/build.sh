@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SDK="/home/hai/droidvm-build/macos/toolchains/sdks/MacOSX26.1.sdk"
+SDK="${MACOS_SDK:-/opt/unixnu-linux/sdks/MacOSX26.1.sdk}"
 CLANG="/opt/unixnu-linux/llvm/bin/clang"
 LD64="/opt/unixnu-linux/CommandLineTools/usr/bin/ld"
-STUBS="/home/hai/unixnu-out/iceland/audio-hal-macos27/tbd-stubs"
-PKG="/mnt/e/unixnu-pad3pro-macos/checkouts/UniXNU-sheng/package"
-DIR="/mnt/e/unixnu-pad3pro-macos/tools/PadAudio"
-WORK="/home/hai/unixnu-out/pad-audio-build"
+STUBS="${UNIXNU_AUDIO_STUBS:-${UNIXNU_OUT:-./build}/audio-hal-macos27/tbd-stubs}"
+PKG="${UNIXNU_PKG:-$(cd "$(dirname "$0")/../../package" && pwd)}"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+WORK="${UNIXNU_OUT:-./build}/pad-audio-build"
 mkdir -p "$WORK"
 
 cp "$STUBS/stub_0_libSystem.B.S" "$WORK/sys.S"

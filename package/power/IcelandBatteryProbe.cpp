@@ -45,11 +45,6 @@ void iceland_dp_pan(const uint8_t *data, uint32_t len) __attribute__((weak_impor
 void iceland_battmgr_release_otg(void);
 void iceland_battmgr_notify_cable(bool connected, bool host_source, bool partner_dfp);
 int iceland_battmgr_otg_status(void);
-extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
-extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
-extern volatile uint32_t native_aes_nonce_key_uses __attribute__((weak_import));
-extern volatile uint32_t native_aes_unsupported_key __attribute__((weak_import));
-extern volatile uint32_t native_aes_last_unsupported_selector __attribute__((weak_import));
 int iceland_battmgr_otg_boost_status(void);
 int iceland_battmgr_oem_set_sync(uint32_t prop, uint32_t val, int32_t *out_rc);
 int iceland_battmgr_get_live_state(int *out_soc, int *out_vbat_mv, int *out_ibat_ma,
@@ -1173,11 +1168,6 @@ public:
         setNum("SoccpFccRc", __atomic_load_n(&gLastFccRc, __ATOMIC_ACQUIRE));
         setNum("SoccpPpsRc", __atomic_load_n(&gLastPpsRc, __ATOMIC_ACQUIRE));
         setNum("SoccpVoocEnRc", __atomic_load_n(&gLastVoocRc, __ATOMIC_ACQUIRE));
-        setNum("FairPlayVmmHideHits", &native_vmm_hide_hits ? __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAes0x899Uses", &native_aes_fairplay_key_uses ? __atomic_load_n(&native_aes_fairplay_key_uses, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAes0x8a4Uses", &native_aes_nonce_key_uses ? __atomic_load_n(&native_aes_nonce_key_uses, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAesUnsupUses", &native_aes_unsupported_key ? __atomic_load_n(&native_aes_unsupported_key, __ATOMIC_RELAXED) : 0);
-        setNum("FairPlayAesLastUnsupSel", &native_aes_last_unsupported_selector ? __atomic_load_n(&native_aes_last_unsupported_selector, __ATOMIC_RELAXED) : 0);
 
         if (hasSv) {
             setNum("SuperVOOCMasterId", sv.master_id);

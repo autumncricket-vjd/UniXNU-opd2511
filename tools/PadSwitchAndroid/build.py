@@ -8,11 +8,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-OUT = Path('/home/hai/unixnu-out/iceland/pad-switch-android-build')
-SDK = Path('/home/hai/droidvm-build/macos/toolchains/sdks/MacOSX26.1.sdk')
+OUT = Path(os.environ.get('UNIXNU_OUT', str(ROOT / 'build'))) / 'pad-switch-android-build'
+SDK = Path(os.environ.get('MACOS_SDK', '/opt/unixnu-linux/sdks/MacOSX26.1.sdk'))
 CLANG = '/opt/unixnu-linux/llvm/bin/clang'
 LD64 = '/opt/unixnu-linux/CommandLineTools/usr/bin/ld'
-LD64_STUB = '/home/hai/droidvm-build/macos/.build-env/llvm/LLVM-21.1.8-Linux-X64/bin/ld64.lld'
+LD64_STUB = os.environ.get('UNIXNU_LD64_LLD', 'ld64.lld')
 NM = '/opt/unixnu-linux/CommandLineTools/usr/bin/nm'
 STRIP = '/opt/unixnu-linux/CommandLineTools/usr/bin/strip'
 
