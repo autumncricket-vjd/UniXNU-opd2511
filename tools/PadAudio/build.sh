@@ -64,11 +64,11 @@ lld -flavor darwin -arch arm64e -platform_version macos 26.0 26.1 -dylib \
   -compatibility_version 1.0 -current_version 1.0 \
   "$WORK/cf.o" -o "$WORK/CoreFoundation.dylib"
 
-python3 - << 'PY'
-import struct
+WORK="$WORK" python3 - << 'PY'
+import os, struct
 from pathlib import Path
-for p in ('/home/hai/unixnu-out/pad-audio-build/libSystem.B.dylib',
-          '/home/hai/unixnu-out/pad-audio-build/CoreFoundation.dylib'):
+for p in (os.path.join(os.environ['WORK'], 'libSystem.B.dylib'),
+          os.path.join(os.environ['WORK'], 'CoreFoundation.dylib')):
     b = bytearray(Path(p).read_bytes())
     struct.pack_into('<I', b, 8, 2)  # CPU_SUBTYPE_ARM64E
     Path(p).write_bytes(b)
