@@ -54,7 +54,7 @@ extern "C" {
 extern unsigned int processor_avail_count;
 int armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t,bool) __attribute__((weak_import));
-int armcpu_sleep_psci_control(int,uint32_t) __attribute__((weak_import));
+__attribute__((weak)) int armcpu_sleep_psci_control(int, uint32_t) { return 1; }
 void iceland_pogo_power_sleep(bool sleep) __attribute__((weak_import));
 uint32_t iceland_pogo_power_status(void) __attribute__((weak_import));
 bool iceland_lid_closed(void);
@@ -73,6 +73,7 @@ void iceland_dpu_sleep(bool asleep) __attribute__((weak_import));
 void iceland_audio_sleep(void) __attribute__((weak_import));
 void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
 void iceland_wifi_net_sleep(bool asleep) __attribute__((weak_import));
+void iceland_bt_sleep(bool asleep) __attribute__((weak_import));
 void iceland_supervooc_sleep(bool entering) __attribute__((weak_import));
 void iceland_gpu_sleep(bool entering) __attribute__((weak_import));
 void iceland_cpufreq_sleep(bool entering) __attribute__((weak_import));
@@ -263,6 +264,8 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
         // Set gSystemAsleep=1 before clearing dark-charge clamshell flag so panel stays dark with zero flash.
         if (iceland_backlight_sleep) iceland_backlight_sleep(true);
         if (iceland_dpu_sleep) iceland_dpu_sleep(true);
+        if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(true);
+        if (iceland_bt_sleep) iceland_bt_sleep(true);
         if (iceland_gpu_sleep) iceland_gpu_sleep(true);
         __atomic_store_n(&gDarkChargeStandby, 0u, __ATOMIC_RELEASE);
         gDarkChargeIdleSinceMs = 0;
@@ -309,6 +312,7 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
             root->requestUserActive(root,"iceland power key");
         }
         if (iceland_wifi_net_sleep) iceland_wifi_net_sleep(false);
+        if (iceland_bt_sleep) iceland_bt_sleep(false);
         if (iceland_backlight_sleep) iceland_backlight_sleep(false);
         if (iceland_touch_sleep) iceland_touch_sleep(false);
         if (iceland_supervooc_sleep) iceland_supervooc_sleep(false);
@@ -355,8 +359,9 @@ void sleepInitThread(void *, wait_result_t) {
         return;
     }
 
-    unsigned pogoRequested = 0;
-    pogoWake = PE_parse_boot_argn("pogo-w",&pogoRequested,sizeof(pogoRequested)) && pogoRequested == 1u &&
+    unsigned pogoRequested = 1u;
+    (void)PE_parse_boot_argn("pogo-w",&pogoRequested,sizeof(pogoRequested));
+    pogoWake = pogoRequested == 1u &&
         iceland_pogo_sleep_prepare && iceland_pogo_sleep_check && iceland_pogo_sleep_restore;
     unsigned lidMode = 1;
     (void)PE_parse_boot_argn("pogo-lid",&lidMode,sizeof(lidMode));

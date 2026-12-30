@@ -397,6 +397,8 @@ extern "C" void native_legacy_gpu_fallback_observed(int status);
 extern "C" {volatile uint64_t native_legacy_early_retires,native_legacy_early_failures;}
 // Swaps the family gave up on after waiting 5 s for them (cancelSwapsAfterTimeout).
 extern "C" {volatile uint64_t native_legacy_swap_timeouts;}
+// Overlay/validation diagnostics: [0] reject count, [1] last reject detail, [2] last reject uMask, [3] validated[] overflows.
+extern "C" {volatile uint32_t native_legacy_ov_diag[8];}
 // Display refresh tick (boot-arg vsync=<Hz>, 0 or absent: off). The original family sends the compositor's vsync message (type 5)
 // through native_legacy_vsync_notify, the unchanged original sender, but only a platform subclass calls it from the panel's vblank and
 // that subclass is not part of this port: without it the render server never saw a vsync. The GOP scanout has no vblank interrupt, so a
@@ -483,6 +485,20 @@ static NativeLegacyDisplay *gDirectDisplay=nullptr;
 static NativeLegacyDisplay *gPrimaryDisplay=nullptr;
 static volatile uint32_t gClamshellPanelOff=0u;
 static IOLock *gSnapshotLock=nullptr;
+static IOSimpleLock *gSwapStateLock=nullptr;
+static inline void swapStateLockInit() {
+    if(!__atomic_load_n(&gSwapStateLock,__ATOMIC_ACQUIRE)) {
+        IOSimpleLock *fresh=IOSimpleLockAlloc();
+        IOSimpleLock *expected=nullptr;
+        if(!__atomic_compare_exchange_n(&gSwapStateLock,&expected,fresh,false,__ATOMIC_RELEASE,__ATOMIC_ACQUIRE) && fresh)
+            IOSimpleLockFree(fresh);
+    }
+}
+struct SwapStateGuard {
+    IOSimpleLock *lk;
+    SwapStateGuard():lk(__atomic_load_n(&gSwapStateLock,__ATOMIC_ACQUIRE)){if(lk)IOSimpleLockLock(lk);}
+    ~SwapStateGuard(){if(lk)IOSimpleLockUnlock(lk);}
+};
 extern "C" void native_legacy_direct_snapshot(void);
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
@@ -588,27 +604,44 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     bool logicalPM=false;
     bool transferred=false;
-    // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
-    // (int-131: swap 3 was validated during swap 2's GPU copy and one remembered pointer lost swap 2, which then never retired and left
-    // every wait on it busy), so more than one can be pending.
-    const OriginalLegacySwapRequest *validated[8]={};
+    // Every request the validator accepted and the family has not retired yet.
+    // Protected by gSwapStateLock because IOMobileFramebufferLegacy::swap_queue() invokes validateSwap()
+    // outside IOCommandGate concurrently across WindowServer render + cursor threads and IOWorkLoop.
+    // No member initializers: IOKit objects are zero-allocated (keeps ctor lean for binding check).
+    static constexpr unsigned kValidatedCap=64;
+    const OriginalLegacySwapRequest *validated[kValidatedCap];
     bool isValidated(const OriginalLegacySwapRequest *request) const {
         if(!request)return false;
-        for(auto entry: validated)if(entry==request)return true;
+        SwapStateGuard g;
+        for(unsigned i=0;i<kValidatedCap;++i)if(validated[i]==request)return true;
         return false;
     }
-    void removeValidated(const OriginalLegacySwapRequest *request) {for(unsigned i=0;i<8;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}
-    uint64_t traceRequestIds[8];
+    void removeValidated(const OriginalLegacySwapRequest *request) {
+        if(!request)return;
+        SwapStateGuard g;
+        for(unsigned i=0;i<kValidatedCap;++i)if(validated[i]==request){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+    }
+    uint64_t traceRequestIds[kValidatedCap];
     uint64_t traceNextRequest=0;
-    uint64_t traceId(const OriginalLegacySwapRequest *r) {for(unsigned i=0;i<8;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}return 0;}
-    uint64_t validatedAt[8];   // no initializer: IOKit objects are allocated zeroed, and a member memset would push the constructor's call to the original C2 out of the binding check's window
-    uint64_t validatedAtMach[8];   // no initializer: mach_absolute_time() when request was validated
+    uint64_t traceId(const OriginalLegacySwapRequest *r) {
+        if(!r)return 0;
+        SwapStateGuard g;
+        for(unsigned i=0;i<kValidatedCap;++i)if(validated[i]==r){if(!traceRequestIds[i])traceRequestIds[i]=++traceNextRequest;return traceRequestIds[i];}
+        return 0;
+    }
+    uint64_t validatedAt[kValidatedCap];
+    uint64_t validatedAtMach[kValidatedCap];
     uint64_t validatedMachAt(const OriginalLegacySwapRequest *request) const {
-        for(unsigned i=0;i<8;++i)if(validated[i]==request)return validatedAtMach[i];
+        if(!request)return 0;
+        SwapStateGuard g;
+        for(unsigned i=0;i<kValidatedCap;++i)if(validated[i]==request)return validatedAtMach[i];
         return 0;
     }
     static uint64_t nowUs() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;}
-    unsigned validatedCount() const {unsigned n=0;for(auto entry: validated)if(entry)++n;return n;}
+    unsigned validatedCount() const {
+        SwapStateGuard g;
+        unsigned n=0;for(unsigned i=0;i<kValidatedCap;++i)if(validated[i])++n;return n;
+    }
     void stat(unsigned index) {native_legacy_swapstat[index]=native_legacy_swapstat[index]+1;}
     void note(unsigned event,int slot,const OriginalLegacySwapRequest *request) {
         if(&native_gpu_trace_enabled && native_gpu_trace_enabled()) {
@@ -634,8 +667,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     // Microseconds since this request was validated, 0 when it is not tracked.
     uint64_t sinceValidated(const OriginalLegacySwapRequest *request) const {
-        for(unsigned i=0;i<8;++i)if(validated[i]==request && validatedAt[i])return nowUs()-validatedAt[i];
-        return 0;
+        if(!request)return 0;
+        uint64_t at=0;
+        {SwapStateGuard g;for(unsigned i=0;i<kValidatedCap;++i)if(validated[i]==request){at=validatedAt[i];break;}}
+        return at?(nowUs()-at):0;
     }
     void noteFlipDelay(const OriginalLegacySwapRequest *request) {
         const uint64_t us=sinceValidated(request);
@@ -655,10 +690,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
     }
     void addValidated(const OriginalLegacySwapRequest *request) {
-        if(isValidated(request))return;
+        if(!request)return;
         const uint64_t us=nowUs(),mt=mach_absolute_time();
-        for(unsigned i=0;i<8;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}
-        validated[0]=request;validatedAt[0]=us;validatedAtMach[0]=mt;
+        SwapStateGuard g;
+        for(unsigned i=0;i<kValidatedCap;++i)if(validated[i]==request)return;
+        for(unsigned i=0;i<kValidatedCap;++i)if(!validated[i]){validated[i]=request;validatedAt[i]=us;validatedAtMach[i]=mt;return;}
+        __atomic_fetch_add(&native_legacy_ov_diag[3],1u,__ATOMIC_RELAXED);
     }
     const OriginalLegacySwapRequest *gpuRequest=nullptr;
     uint64_t gpuTraceRequest=0;
@@ -699,15 +736,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
     struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical,linPa0,linPaLast;bool isUbwc;uint32_t ubwcGen;};
     static constexpr unsigned kDirectSlots=4;
-    static constexpr unsigned kOvMaxLayers=3,kOvSlotsPerLayer=3;
+    static constexpr unsigned kOvMaxLayers=3,kOvSlotsPerLayer=3,kOvCursorSmallSlots=8,kOvMaxSlots=10;
     struct OvState {
-        DirectSlot slots[kOvMaxLayers][kOvSlotsPerLayer];
+        DirectSlot slots[kOvMaxLayers][kOvMaxSlots];
+        IOMemoryMap *cpuMaps[kOvMaxLayers][kOvMaxSlots];
         int shownSlot[kOvMaxLayers];
         int pendingSlot[kOvMaxLayers];
         IcelandDpuOvReq curReq[kOvMaxLayers];
         IcelandDpuOvReq pendingReq[kOvMaxLayers];
         bool activeLayer[kOvMaxLayers];
         bool active;
+        bool onlyPending;
         uint32_t maxLayers;
     };
     static inline OvState ovState={};
@@ -869,6 +908,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         // GopFramebuffer#30: clear latchCoarseWake BEFORE latchTick() so genuine HW-VBlank
         // latches are never misclassified as CoarseOvershoot and keep vsyncPllAnchor locked.
         if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchCoarseWake=false;latchTick();}
+        else if(ovMultiLayer && ovState.onlyPending){ovPromoteIfLatched();}
         if(vsyncArmed && vsyncTimer) {
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
             if(lockMode) {
@@ -906,7 +946,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(vsyncTimer)vsyncTimer->cancelTimeout();
             native_legacy_vsync_observed(2,vsyncHz);
         }
-        if(!vsyncArmed && !latchRequest && &iceland_dpu_vblank_arm) {
+        if(!vsyncArmed && !latchRequest && !ovState.onlyPending && &iceland_dpu_vblank_arm) {
             iceland_dpu_vblank_arm(false);
         }
     }
@@ -985,6 +1025,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         scanReturn.reset();
         snapshotPin={};
+        swapStateLockInit();
         if(!__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE)) {
             IOLock *fresh=IOLockAlloc();
             IOLock *expected=nullptr;
@@ -1140,6 +1181,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         bool opaque,hidden;
     };
     static void ovResetState() {
+        SwapStateGuard g;
         for(unsigned e=0;e<kOvMaxLayers;++e) {
             ovState.shownSlot[e]=-1;
             ovState.pendingSlot[e]=-1;
@@ -1148,6 +1190,32 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             ovState.activeLayer[e]=false;
         }
         ovState.active=false;
+        ovState.onlyPending=false;
+    }
+    static void ovPromotePending() {
+        SwapStateGuard g;
+        bool anyOv=false;
+        for(unsigned e=0;e<kOvMaxLayers;++e) {
+            if(ovState.pendingSlot[e]>=0) {
+                ovState.shownSlot[e]=ovState.pendingSlot[e];
+                ovState.curReq[e]=ovState.pendingReq[e];
+                ovState.activeLayer[e]=true;
+                ovState.pendingSlot[e]=-1;
+            } else if(ovState.pendingSlot[e]==-2) {
+                ovState.shownSlot[e]=-1;
+                ovState.activeLayer[e]=false;
+                ovState.curReq[e]={};
+                ovState.pendingSlot[e]=-1;
+            }
+            if(ovState.activeLayer[e])anyOv=true;
+        }
+        ovState.active=anyOv;
+        ovState.onlyPending=false;
+    }
+    void ovPromoteIfLatched() {
+        if(!ovState.onlyPending || latchRequest)return;
+        if(icelandDpu && !iceland_dpu_flushed())return;
+        ovPromotePending();
     }
     bool parseExtraLayer(const OriginalLegacySwapRequest *r,OSObject *s,unsigned layerIdx,uint32_t dispW,uint32_t dispH,OvParsed &out) const {
         out={};
@@ -1184,22 +1252,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         return true;
     }
     int ovDirectSlot(unsigned e,OSObject *surface,IOMemoryDescriptor *memory) {
-        if(!&iceland_dpu_ov_map || e>=kOvMaxLayers)return -1;
+        if(!&iceland_dpu_ov_map || e>=kOvMaxLayers || !memory)return -1;
         ++directClock;
-        for(unsigned k=0;k<kOvSlotsPerLayer;++k) {
+        const bool isCursorSmall=(e==2u && memory->getLength()<=(2ull<<20));
+        const unsigned kStart=(e==2u && !isCursorSmall)?kOvCursorSmallSlots:0u;
+        const unsigned kEnd=(e==2u)?(isCursorSmall?kOvCursorSmallSlots:kOvMaxSlots):kOvSlotsPerLayer;
+        for(unsigned k=kStart;k<kEnd;++k) {
             if(ovState.slots[e][k].surface==surface && ovState.slots[e][k].memory==memory) {
                 ovState.slots[e][k].used=directClock;
                 return int(k);
             }
         }
         int pick=-1;
-        for(unsigned k=0;k<kOvSlotsPerLayer;++k) {
+        for(unsigned k=kStart;k<kEnd;++k) {
             if(int(k)==ovState.shownSlot[e] || int(k)==ovState.pendingSlot[e])continue;
             if(pick<0 || !ovState.slots[e][k].surface || (ovState.slots[e][pick].surface && ovState.slots[e][k].used<ovState.slots[e][pick].used))pick=int(k);
         }
         if(pick<0)return -1;
         DirectSlot &slot=ovState.slots[e][pick];
         if(slot.surface) {
+            OSSafeReleaseNULL(ovState.cpuMaps[e][pick]);
             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
         }
         if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess)return -1;
@@ -1211,18 +1283,25 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[count++]=pa+at;
             offset+=length;
         }
-        const unsigned smmuSlot=e*kOvSlotsPerLayer+unsigned(pick);
+        // SMMU slot mapping: e=0 -> 0..2, e=1 -> 3..5, e=2 large (k=8..9) -> 6..7, e=2 small (k=0..7) -> 8..15.
+        const unsigned smmuSlot=(e<2u)?(e*kOvSlotsPerLayer+unsigned(pick)):
+                                (isCursorSmall?(8u+unsigned(pick)):(6u+unsigned(pick-int(kOvCursorSmallSlots))));
         const uint32_t iova=(ok && count)?iceland_dpu_ov_map(smmuSlot,directPages,count):0u;
         if(!iova){memory->complete();return -1;}
         surface->retain();memory->retain();
         slot={surface,memory,iova,directClock,directPages[0],directPages[count/2],directPages[count-1],directPages[0],directPages[count-1],false,0u};
         return pick;
     }
-    static void ovFlushCpuCache(IOMemoryDescriptor *mem,uint64_t bytes) {
-        if(!mem || !bytes)return;
+    static void ovFlushCpuCache(unsigned e,int oslot,IOMemoryDescriptor *mem,uint64_t bytes) {
+        if(!mem || !bytes || e>=kOvMaxLayers || oslot<0 || unsigned(oslot)>=kOvMaxSlots)return;
         const uint64_t len=bytes<mem->getLength()?bytes:mem->getLength();
         if(len>(8ull<<20))return;
-        if(IOMemoryMap *m=mem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache)) {
+        IOMemoryMap *m=ovState.cpuMaps[e][oslot];
+        if(!m) {
+            m=mem->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);
+            ovState.cpuMaps[e][oslot]=m;
+        }
+        if(m) {
             const uintptr_t va=(uintptr_t)m->getVirtualAddress();
             if(va && m->getLength()>=len) {
                 uint64_t ctr=0;
@@ -1235,12 +1314,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 }
                 __asm__ volatile("dsb sy" ::: "memory");
             }
-            m->release();
         }
     }
     void ovReleaseSlots() {
         for(unsigned e=0;e<kOvMaxLayers;++e) {
-            for(unsigned k=0;k<kOvSlotsPerLayer;++k) {
+            for(unsigned k=0;k<kOvMaxSlots;++k) {
+                OSSafeReleaseNULL(ovState.cpuMaps[e][k]);
                 if(ovState.slots[e][k].surface) {
                     ovState.slots[e][k].memory->complete();
                     OSSafeReleaseNULL(ovState.slots[e][k].memory);
@@ -1456,8 +1535,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 obsSet(5,stride);
             }
             obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
-            for(unsigned i=0;i<8;++i)
-                if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+            {SwapStateGuard g;for(unsigned i=0;i<kValidatedCap;++i)
+                if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}}
         }
         stat(9);note(4,slot,request);noteFlipDelay(request);
         shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;directRetired=false;
@@ -1658,24 +1737,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_direct[5]=native_legacy_direct[5]+us;
         const int prevShown=shownSlot;
         shownSlot=pendingSlot;pendingSlot=-1;
-        if(ovMultiLayer) {
-            bool anyOv=false;
-            for(unsigned e=0;e<kOvMaxLayers;++e) {
-                if(ovState.pendingSlot[e]>=0) {
-                    ovState.shownSlot[e]=ovState.pendingSlot[e];
-                    ovState.activeLayer[e]=true;
-                    ovState.curReq[e]=ovState.pendingReq[e];
-                    ovState.pendingSlot[e]=-1;
-                } else if(ovState.pendingSlot[e]==-2) {
-                    ovState.shownSlot[e]=-1;
-                    ovState.activeLayer[e]=false;
-                    ovState.curReq[e]={};
-                    ovState.pendingSlot[e]=-1;
-                }
-                if(ovState.activeLayer[e])anyOv=true;
-            }
-            ovState.active=anyOv;
-        }
+        if(ovMultiLayer)ovPromotePending();
         stat(10);note(5,shownSlot,latchRequest);
         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
         const bool wasRetired=directRetired;directRetired=false;
@@ -1705,12 +1767,13 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         kickSwapQueue();
     }
     // Back to the boot loader's memory (the blank frame and the copy are drawn there).
-    void directToBoot() {
+    bool directToBoot() {
         latchCoarseWake=false;
-        if(!directOn || directBoot)return;
+        if(!directOn || directBoot)return false;
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
+        bool cleared=false;
         // Pre-clear boot framebuffer to pure black BEFORE DPU switches scanout back to 0xfc800000,
         // so the -v verbose boot console text can never flash on screen during display hide/unplug.
         if(!dpOut && bootMapping && bootMapping->getVirtualAddress() && bootMapping->getLength()) {
@@ -1720,6 +1783,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                     bootMapping->getLength(),v.v_rowBytes,bw,bh,0xff000000U);
                 __asm__ volatile("dsb sy" ::: "memory");
+                cleared=true;
             }
         }
         if(icelandDpu && &iceland_dpu_ov_disable)(void)iceland_dpu_ov_disable(false);
@@ -1728,6 +1792,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         else flip(kBootIova,kBootStride);
         directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
+        return cleared;
     }
     bool vsyncWanted() const {
         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
@@ -1918,7 +1983,8 @@ public:
     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
     void stop(IOService *provider) override {
         stopVsync();
-        transferred=false;for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        transferred=false;
+        {SwapStateGuard g;for(unsigned i=0;i<kValidatedCap;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}
         gpuRequest=nullptr;gpuRetired=false;
         // The timer and cancellation must take ownership of a request on the same work loop.
         auto revoke=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
@@ -2029,16 +2095,18 @@ public:
     void publishMultiLayers(uint32_t maxLayers) {
         OSDictionary *layers=OSDictionary::withCapacity(2);
         OSNumber *count=OSNumber::withNumber(uint64_t(maxLayers),32);
+        unsigned curPlane=1;PE_parse_boot_argn("dpu-cursor-plane",&curPlane,sizeof(curPlane));
         bool ok=layers && count && layers->setObject("MaxNumLayers",count) &&
                 layers->setObject("FullFrameRequired",kOSBooleanTrue) &&
                 setProperty("IOMFBRGBMultiPlaneSupportKey",kOSBooleanTrue) &&
                 setProperty("IOMFBDisableFlip",kOSBooleanTrue) &&
-                setProperty("CursorPlane",uint64_t(maxLayers-1u),32) &&
+                (curPlane==1u?setProperty("CursorPlane",uint64_t(maxLayers-1u),32):(removeProperty("CursorPlane"),true)) &&
                 setProperty("IOMFBNumLayers",layers);
         OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);
         if(!ok){ovMultiLayer=false;ovState.maxLayers=1u;publishOneLayer();}
     }
     bool startDisplay(IOService *provider) {
+        swapStateLockInit();
         if(!IOMobileFramebufferLegacy::start(provider))return false;
         if(!native_legacy_ring) {
             const uint32_t cap=65536;
@@ -2149,7 +2217,8 @@ public:
         uint32_t reqMask=0;
         memcpy(&reqMask,reinterpret_cast<const unsigned char *>(request)+kRequestMasks,4);
 
-        // Extra-layer-only zero-copy hardware flip (e.g. cursor/video/HUD on Layers 1..3: zero Layer 0 / GPU work!).
+        if(ovMultiLayer && ovState.onlyPending && !latchRequest)ovPromoteIfLatched();
+        // Extra-layer-only zero-copy hardware flip (e.g. cursor/video/HUD on Layers 1..3: never stalls Layer 0!).
         if(ovMultiLayer && directOn && icelandDpu && !dpOut && !gpuBypass && !latchRequest &&
            (reqMask&1u)==0u && (reqMask&0xeu)!=0u) {
             if(!native_legacy_prepare_scanout()){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
@@ -2157,6 +2226,7 @@ public:
             const bool ovEn=!&iceland_dpu_ov_enable_get || iceland_dpu_ov_enable_get()!=0;
             IcelandDpuOvReq scene[kOvMaxLayers]={};
             int nextPend[kOvMaxLayers]={-1,-1,-1};
+            int flushSlot[kOvMaxLayers]={-1,-1,-1};
             const DirectSlot *extraFence[kOvMaxLayers]={};
             IOMemoryDescriptor *flushMem[kOvMaxLayers]={};
             uint64_t flushLen[kOvMaxLayers]={};
@@ -2164,6 +2234,7 @@ public:
             bool anyActive=false;
             for(unsigned e=0;e<kOvMaxLayers;++e) {
                 const unsigned layer=e+1u;
+                const bool effActive=(ovState.pendingSlot[e]>=0) || (ovState.pendingSlot[e]!=-2 && ovState.activeLayer[e]);
                 if(ovEn && (reqMask&(1u<<layer))) {
                     OSObject *sx=surfaces[layer];
                     OvParsed ov={};
@@ -2173,52 +2244,128 @@ public:
                             scene[e]={ovState.slots[e][oslot].iova,uint32_t(ov.stride),ov.src[0],ov.src[1],
                                       ov.dst[0],ov.dst[1],ov.dst[2],ov.dst[3],uint8_t(ov.opaque?1:0),{}};
                             nextPend[e]=oslot;
+                            flushSlot[e]=oslot;
                             extraFence[nFence++]=&ovState.slots[e][oslot];
                             flushMem[e]=ov.memory;
                             flushLen[e]=ov.stride*(ov.src[1]+ov.src[3]);
                             anyActive=true;
-                        } else if(ovState.activeLayer[e]) {
+                        } else if(effActive) {
                             nextPend[e]=-2;
                         }
-                    } else if(ovState.activeLayer[e]) {
+                    } else if(effActive) {
                         nextPend[e]=-2;
                     }
-                } else if(ovEn && ovState.activeLayer[e]) {
-                    scene[e]=ovState.curReq[e];
+                } else if(ovEn && effActive) {
+                    scene[e]=(ovState.pendingSlot[e]>=0)?ovState.pendingReq[e]:ovState.curReq[e];
                     anyActive=true;
-                } else if(!ovEn && ovState.activeLayer[e]) {
+                } else if(!ovEn && effActive) {
                     nextPend[e]=-2;
                 }
             }
             if(nFence>0 && !gpuWrote(request,nullptr,&pendingE1,extraFence,nFence)){transferred=true;return;}
             for(unsigned e=0;e<kOvMaxLayers;++e) {
-                if(flushMem[e])ovFlushCpuCache(flushMem[e],flushLen[e]);
+                if(flushMem[e])ovFlushCpuCache(e,flushSlot[e],flushMem[e],flushLen[e]);
             }
             if(anyActive) {
                 if(&iceland_dpu_ov_stage_scene && &iceland_dpu_ov_commit_only &&
                    iceland_dpu_ov_stage_scene(scene,kOvMaxLayers) && iceland_dpu_ov_commit_only()) {
-                    for(unsigned e=0;e<kOvMaxLayers;++e) {
-                        ovState.pendingSlot[e]=nextPend[e];
-                        if(nextPend[e]>=0)ovState.pendingReq[e]=scene[e];
+                    const bool cursorOnly=((reqMask&0xfu)==0x8u);
+                    {
+                        SwapStateGuard g;
+                        for(unsigned e=0;e<kOvMaxLayers;++e) {
+                            if(nextPend[e]!=-1) {
+                                if(nextPend[e]>=0)ovState.pendingReq[e]=scene[e];
+                                ovState.pendingSlot[e]=nextPend[e];
+                            }
+                        }
+                        ovState.active=true;
+                        ovState.onlyPending=cursorOnly;
                     }
                     native_legacy_swap_stage(1);
                     stat(9);note(4,0,request);noteFlipDelay(request);
+                    if(cursorOnly) {
+                        if(gopHwVblank && &iceland_dpu_vblank_arm)iceland_dpu_vblank_arm(true);
+                        native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                        if(retireSwap(request,true,mach_absolute_time())) {
+                            transferred=false;
+                            kickSwapQueue();
+                        } else {
+                            transferred=false;
+                        }
+                        return;
+                    }
                     pendingSlot=shownSlot;latchRequest=request;transferred=true;directRetired=false;
                     latchStart=mach_absolute_time();armLatchTimer(true);
                     return;
                 }
             } else if(ovState.active && &iceland_dpu_ov_disable) {
+                const bool cursorOnly=((reqMask&0xfu)==0x8u);
                 (void)iceland_dpu_ov_disable(true);
-                for(unsigned e=0;e<kOvMaxLayers;++e)ovState.pendingSlot[e]=-2;
+                {
+                    SwapStateGuard g;
+                    for(unsigned e=0;e<kOvMaxLayers;++e)ovState.pendingSlot[e]=-2;
+                    ovState.onlyPending=cursorOnly;
+                }
+                if(cursorOnly) {
+                    if(gopHwVblank && &iceland_dpu_vblank_arm)iceland_dpu_vblank_arm(true);
+                    stat(8);native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                    if(retireSwap(request,true,mach_absolute_time())) {
+                        transferred=false;
+                        kickSwapQueue();
+                    } else {
+                        transferred=false;
+                    }
+                    return;
+                }
                 pendingSlot=shownSlot;latchRequest=request;transferred=true;directRetired=false;
                 latchStart=mach_absolute_time();armLatchTimer(true);
                 return;
             }
-            transferred=true;stat(8);native_legacy_transfer_observed(kIOReturnSuccess,request,0);
-            finishTransfer(request,false,mach_absolute_time());
+            stat(8);native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+            if(retireSwap(request,false,mach_absolute_time())) {
+                transferred=false;
+                kickSwapQueue();
+            } else {
+                transferred=false;
+            }
             return;
         }
         if(!surface) {
+            static uint32_t blankLogs=0;
+            if(!dpOut && blankLogs<12u) {
+                ++blankLogs;
+                uint32_t cM=0,bgC=0;
+                memcpy(&cM,reinterpret_cast<const unsigned char *>(request)+kRequestMasks+4,4);
+                memcpy(&bgC,reinterpret_cast<const unsigned char *>(request)+kRequestMasks+8,4);
+                IOLog("ov: blank u=%x c=%x bg=%x s1=%d ov=%d lr=%d db=%d\n",
+                      reqMask,cM,bgC,surfaces[1]?1:0,ovState.active?1:0,latchRequest?1:0,directBoot?1:0);
+            }
+            // Non-Layer-0 swap (e.g. cursor hide/detach or bg-only) must never blank Layer 0.
+            if(!dpOut && ovMultiLayer && directOn && icelandDpu && (reqMask&1u)==0u) {
+                if(ovState.active && &iceland_dpu_ov_disable && (reqMask&0xeu)!=0u) {
+                    const bool cursorOnly=((reqMask&0xfu)==0x8u);
+                    (void)iceland_dpu_ov_disable(true);
+                    {
+                        SwapStateGuard g;
+                        for(unsigned e=0;e<kOvMaxLayers;++e)ovState.pendingSlot[e]=-2;
+                        ovState.onlyPending=cursorOnly;
+                    }
+                    if(cursorOnly) {
+                        if(gopHwVblank && &iceland_dpu_vblank_arm)iceland_dpu_vblank_arm(true);
+                        stat(8);native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                        if(retireSwap(request,true,mach_absolute_time())){transferred=false;kickSwapQueue();}
+                        else transferred=false;
+                        return;
+                    }
+                    pendingSlot=shownSlot;latchRequest=request;transferred=true;directRetired=false;
+                    latchStart=mach_absolute_time();armLatchTimer(true);
+                    return;
+                }
+                stat(8);native_legacy_transfer_observed(kIOReturnSuccess,request,0);
+                if(retireSwap(request,false,mach_absolute_time())){transferred=false;kickSwapQueue();}
+                else transferred=false;
+                return;
+            }
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
@@ -2231,9 +2378,9 @@ public:
             }
             if(snapshotPin.deferFallbackKickIfActive())return;
             if(!dpOut && !native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
-            if(!dpOut)directToBoot();
+            const bool clearedBySwitch=(!dpOut && directToBoot());
             noteScanTaken(request,&scanBlank);
-            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+            if(!clearedBySwitch && !native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
                 if(!dpOut)native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
@@ -2325,6 +2472,7 @@ public:
             // Prepare optional extra layers 1..3 BEFORE gpuWrote() so all fences capture atomically.
             IcelandDpuOvReq scene[kOvMaxLayers]={};
             int nextPend[kOvMaxLayers]={-1,-1,-1};
+            int flushSlot[kOvMaxLayers]={-1,-1,-1};
             const DirectSlot *extraFence[kOvMaxLayers]={};
             IOMemoryDescriptor *flushMem[kOvMaxLayers]={};
             uint64_t flushLen[kOvMaxLayers]={};
@@ -2336,6 +2484,7 @@ public:
                     ovTouched=true;
                     for(unsigned e=0;e<kOvMaxLayers;++e) {
                         const unsigned layer=e+1u;
+                        const bool effActive=(ovState.pendingSlot[e]>=0) || (ovState.pendingSlot[e]!=-2 && ovState.activeLayer[e]);
                         if(ovEn && (reqMask&(1u<<layer))) {
                             OSObject *sx=surfaces[layer];
                             OvParsed ov={};
@@ -2345,20 +2494,21 @@ public:
                                     scene[e]={ovState.slots[e][oslot].iova,uint32_t(ov.stride),ov.src[0],ov.src[1],
                                               ov.dst[0],ov.dst[1],ov.dst[2],ov.dst[3],uint8_t(ov.opaque?1:0),{}};
                                     nextPend[e]=oslot;
+                                    flushSlot[e]=oslot;
                                     extraFence[nFence++]=&ovState.slots[e][oslot];
                                     flushMem[e]=ov.memory;
                                     flushLen[e]=ov.stride*(ov.src[1]+ov.src[3]);
                                     ovAnyActive=true;
-                                } else if(ovState.activeLayer[e]) {
+                                } else if(effActive) {
                                     nextPend[e]=-2;
                                 }
-                            } else if(ovState.activeLayer[e]) {
+                            } else if(effActive) {
                                 nextPend[e]=-2;
                             }
-                        } else if(ovEn && ovState.activeLayer[e]) {
-                            scene[e]=ovState.curReq[e];
+                        } else if(ovEn && effActive) {
+                            scene[e]=(ovState.pendingSlot[e]>=0)?ovState.pendingReq[e]:ovState.curReq[e];
                             ovAnyActive=true;
-                        } else if(!ovEn && ovState.activeLayer[e]) {
+                        } else if(!ovEn && effActive) {
                             nextPend[e]=-2;
                         }
                     }
@@ -2368,17 +2518,22 @@ public:
             // Atomic single-VSync staging when both Layer 0 and Layers 1..3 update in the same swap.
             if(ovTouched) {
                 for(unsigned e=0;e<kOvMaxLayers;++e) {
-                    if(flushMem[e])ovFlushCpuCache(flushMem[e],flushLen[e]);
+                    if(flushMem[e])ovFlushCpuCache(e,flushSlot[e],flushMem[e],flushLen[e]);
                 }
                 if(ovAnyActive && &iceland_dpu_ov_stage_scene) {
                     if(iceland_dpu_ov_stage_scene(scene,kOvMaxLayers)) {
+                        SwapStateGuard g;
                         for(unsigned e=0;e<kOvMaxLayers;++e) {
-                            ovState.pendingSlot[e]=nextPend[e];
-                            if(nextPend[e]>=0)ovState.pendingReq[e]=scene[e];
+                            if(nextPend[e]!=-1) {
+                                if(nextPend[e]>=0)ovState.pendingReq[e]=scene[e];
+                                ovState.pendingSlot[e]=nextPend[e];
+                            }
                         }
+                        ovState.active=true;
                     }
                 } else if(ovState.active && &iceland_dpu_ov_disable) {
                     (void)iceland_dpu_ov_disable(false);
+                    SwapStateGuard g;
                     for(unsigned e=0;e<kOvMaxLayers;++e)ovState.pendingSlot[e]=-2;
                 }
             }
@@ -2398,8 +2553,8 @@ public:
                 if(phase1) {
                     Phase1Write update;
                     obsInc(1);obsSet(8,1);obsInc(26);obsValidatedUs=0;
-                    for(unsigned i=0;i<8;++i)
-                        if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}
+                    {SwapStateGuard g;for(unsigned i=0;i<kValidatedCap;++i)
+                        if(validated[i]==request){obsValidatedUs=validatedAt[i];break;}}
                 }
                 stat(9);note(4,slot,request);noteFlipDelay(request);
                 shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;directRetired=false;
@@ -2566,14 +2721,18 @@ public:
         dpoLatchReq=nullptr;dpoPendingSlot=-1;
         if(latchRequest && phase1){Phase1Write update;obsInc(4);}
         latchRequest=nullptr;pendingSlot=-1;pendingE1={};
-        for(unsigned e=0;e<kOvMaxLayers;++e)ovState.pendingSlot[e]=-1;
+        {
+            SwapStateGuard g;
+            for(unsigned e=0;e<kOvMaxLayers;++e)ovState.pendingSlot[e]=-1;
+            ovState.onlyPending=false;
+        }
         vsyncPllAnchor=0;latchCoarseWake=false;
         clearStaged();
         for(auto &tk:takenSwaps)tk={};
         scanReturn.reset();
         snapshotPin.cancelPendingWork();
         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
-        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+        {SwapStateGuard g;for(unsigned i=0;i<kValidatedCap;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}}
         gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;timedKickDeferred=false;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
@@ -2735,7 +2894,23 @@ public:
                word(kRequestDims)==width && word(kRequestDims+4)==height &&
                ((uMask|cMask)&~0x8000000fu)==0u && (cMask&~uMask)==0u && (uMask&activeBits)!=0u &&
                ((uMask&0x80000000u)?bgColor==0xff000000u:bgColor==0u)) {
-                bool l0Ok=true,extraOk=true;
+                bool l0Ok=true,extraOk=true,canPlanFail=false;
+                // Snapshot ovState atomically under gSwapStateLock (validateSwap runs outside IOCommandGate!).
+                bool snapActive=false;
+                int snapPend[kOvMaxLayers]={-1,-1,-1};
+                bool snapActL[kOvMaxLayers]={};
+                IcelandDpuOvReq snapPendReq[kOvMaxLayers]={};
+                IcelandDpuOvReq snapCurReq[kOvMaxLayers]={};
+                {
+                    SwapStateGuard g;
+                    snapActive=ovState.active;
+                    for(unsigned e=0;e<kOvMaxLayers;++e) {
+                        snapPend[e]=ovState.pendingSlot[e];
+                        snapActL[e]=ovState.activeLayer[e];
+                        snapPendReq[e]=ovState.pendingReq[e];
+                        snapCurReq[e]=ovState.curReq[e];
+                    }
+                }
                 if(uMask&1u) {
                     l0Ok=false;
                     if(surfaces[0] && surfaces[0]->metaCast("IOSurface")) {
@@ -2745,7 +2920,7 @@ public:
                            r1[0]==0 && r1[1]==0 && r1[2]==width && r1[3]==height) {
                             IOMemoryDescriptor *m0=native_legacy_surface_descriptor(surfaces[0]);
                             const uint32_t f0=native_legacy_surface_format(surfaces[0]),p0=native_legacy_surface_planes(surfaces[0]);
-                            const bool fmtOk=((uMask&0xeu) || ovState.active)?nativeBgra(f0,p0):nativeScanoutFormat(f0,p0);
+                            const bool fmtOk=((uMask&0xeu) || snapActive)?nativeBgra(f0,p0):nativeScanoutFormat(f0,p0);
                             if(native_legacy_surface_width(surfaces[0])>=width && native_legacy_surface_height(surfaces[0])>=height &&
                                fmtOk && m0 && m0->metaCast("IOMemoryDescriptor") &&
                                native_legacy_surface_bounds(width,height,native_legacy_surface_stride(surfaces[0]),
@@ -2764,26 +2939,42 @@ public:
                         const unsigned layer=e+1u;
                         if((uMask&(1u<<layer))==0u) {
                             if(ovEn) {
-                                if(ovState.pendingSlot[e]>=0){cand[e]=ovState.pendingReq[e];anyCand=true;}
-                                else if(ovState.pendingSlot[e]!=-2 && ovState.activeLayer[e]){cand[e]=ovState.curReq[e];anyCand=true;}
+                                if(snapPend[e]>=0){cand[e]=snapPendReq[e];anyCand=true;}
+                                else if(snapPend[e]!=-2 && snapActL[e]){cand[e]=snapCurReq[e];anyCand=true;}
                             }
                             continue;
                         }
                         if(!surfaces[layer])continue; // explicit detach
                         if(layer>=maxL || !ovEn){extraOk=false;break;}
                         OvParsed ov={};
-                        if(!parseExtraLayer(request,surfaces[layer],layer,width,height,ov)){extraOk=false;break;}
+                        if(!parseExtraLayer(request,surfaces[layer],layer,width,height,ov)){
+                            static uint32_t ovRej=0;
+                            if(ovRej<12u){
+                                ++ovRej;
+                                uint32_t xf=0;memcpy(&xf,bytes+0x268u+4u*layer,4);
+                                IOLog("ov: rej L%u f=%x p=%u xf=%x s=%u,%u+%ux%u d=%u,%u+%ux%u\n",
+                                      layer,native_legacy_surface_format(surfaces[layer]),
+                                      native_legacy_surface_planes(surfaces[layer]),xf,
+                                      ov.src[0],ov.src[1],ov.src[2],ov.src[3],
+                                      ov.dst[0],ov.dst[1],ov.dst[2],ov.dst[3]);
+                            }
+                            extraOk=false;break;
+                        }
                         if(!ov.hidden) {
                             cand[e]={0u,uint32_t(ov.stride),ov.src[0],ov.src[1],ov.dst[0],ov.dst[1],ov.dst[2],ov.dst[3],uint8_t(ov.opaque?1:0),{}};
                             anyCand=true;
                         }
                     }
                     if(extraOk && anyCand && (&iceland_dpu_ov_can_plan) && !iceland_dpu_ov_can_plan(cand,kOvMaxLayers)) {
-                        extraOk=false;
+                        extraOk=false;canPlanFail=true;
                     }
                 }
                 if(l0Ok && extraOk) {
                     reason=0;accepted=true;
+                } else if(!dpOut) {
+                    __atomic_fetch_add(&native_legacy_ov_diag[0],1u,__ATOMIC_RELAXED);
+                    native_legacy_ov_diag[1]=((uint32_t)reason<<24)|((l0Ok?1u:0u)<<16)|((extraOk?1u:0u)<<8)|(canPlanFail?1u:0u);
+                    native_legacy_ov_diag[2]=uMask;
                 }
             }
             if(!accepted && surface && surface->metaCast("IOSurface") && !surfaces[1] && !surfaces[2] && !surfaces[3] &&

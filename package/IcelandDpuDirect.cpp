@@ -16,6 +16,10 @@
 
 extern "C" {
 void iceland_power_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_swap_timeouts __attribute__((weak_import));
+extern volatile uint32_t native_legacy_ov_diag[8] __attribute__((weak_import));
 void iceland_touch_sleep(bool asleep) __attribute__((weak_import));
 IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
                            uint32_t *readback, uint64_t *router) __attribute__((weak_import));
@@ -128,16 +132,23 @@ constexpr uint32_t kDpoIova    = kSlotBase + kSlots * kSlotBytes; // 0x88000000 
 constexpr uint32_t kDpoHalf    = 32u << 20;
 constexpr uint32_t kDpoL3      = (2u * kDpoHalf) >> 21;           // 32 L3 tables = 64 MiB
 // Extra Layers 1..3 (Stages 6..8, dynamic DMA1..DMA5 pool) zero-copy IOVA window:
-// 9 x 32 MiB (3 slots/layer) @ 0x8C000000..0x9DFFFFFF
-constexpr uint32_t kOvMaxLayers = 3u;
-constexpr uint32_t kOvMaxPipes  = 5u;
-constexpr uint32_t kOvSlots     = 9u;
-constexpr uint32_t kOvSlotBytes = 32u << 20;
-constexpr uint32_t kOvIovaBase  = kDpoIova + 2u * kDpoHalf;        // 0x8C000000
-constexpr uint32_t kOvL3        = (kOvSlots * kOvSlotBytes) >> 21; // 144 L3 tables = 288 MiB
-constexpr uint32_t kOvStage0Off = 0x40u + 6u * 0x30u;              // LM0..LM3 Stage 6 (Stages 6,7,8 step 0x30)
-constexpr uint32_t kOvLmFlush   = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9); // LM0..LM3
-constexpr uint32_t kVigPipeMask = 0x000f0000u;                     // VIG0..3 CTL FETCH/PIPE_ACTIVE bits
+// 144 L3 tables = 288 MiB @ 0x8C000000..0x9DFFFFFF:
+//   slots 0..7  : 8 x 32 MiB (128 L3 tables @ 0x8C000000..0x9BFFFFFF) for Layers 1/2 & large Layer 3
+//   slots 8..15 : 8 x  2 MiB (  8 L3 tables @ 0x9C000000..0x9CFFFFFF) fast cursor pool for Layer 3
+constexpr uint32_t kOvMaxLayers   = 3u;
+constexpr uint32_t kOvMaxPipes    = 5u;
+constexpr uint32_t kOvLargeSlots  = 8u;
+constexpr uint32_t kOvSmallSlots  = 8u;
+constexpr uint32_t kOvTotalSlots  = kOvLargeSlots + kOvSmallSlots; // 16
+constexpr uint32_t kOvSlotBytes   = 32u << 20;
+constexpr uint32_t kOvSmallBytes  = 2u << 20;
+constexpr uint32_t kOvIovaBase    = kDpoIova + 2u * kDpoHalf;      // 0x8C000000
+constexpr uint32_t kOvL3          = 144u;                          // 288 MiB total
+constexpr uint32_t kOvIovaEnd     = kOvIovaBase + (kOvL3 << 21);   // 0x9E000000
+constexpr uint32_t kOvStage0Off   = 0x40u + 6u * 0x30u;            // LM0..LM3 Stage 6 (Stages 6,7,8 step 0x30)
+constexpr uint32_t kOvLmFlush     = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9); // LM0..LM3
+constexpr uint32_t kOvAllDmaFlush = (1u << 12) | (1u << 24) | (1u << 25) | (1u << 13) | (1u << 14);
+constexpr uint32_t kVigPipeMask   = 0x000f0000u;                   // VIG0..3 CTL FETCH/PIPE_ACTIVE bits
 // DMA1..DMA5 (DMA1..4 CORE GDSC, DMA5 INT2 GDSC; zero conflict with DP-out DMA0 on CTL_1/LM_4)
 constexpr uint32_t kOvDmaBase[kOvMaxPipes]  = { 0x0a1000u, 0x0aa000u, 0x0b3000u, 0x0bc000u, 0x0c5000u };
 constexpr uint32_t kOvDmaFetch[kOvMaxPipes] = { 1u << 1,   1u << 2,   1u << 3,   1u << 4,   1u << 5   };
@@ -199,6 +210,7 @@ struct DpuState {
     uint32_t ovLastFlush = 0u;       // extra CTL_0_FLUSH bits currently awaiting hardware latch
     uint32_t ovRetireClkMask = 0u;
     uint32_t ovCurDstX = 0u, ovCurDstY = 0u, ovCurW = 0u, ovCurH = 0u;
+    uint32_t ovSlotPages[kOvTotalSlots] = {};
     uint64_t ovStages = 0ULL, ovOnlyCommits = 0ULL, ovDisables = 0ULL, ovMaps = 0ULL;
     bool live = false, va64 = false, tried = false;
     bool ubwcWs = false, ubwcActive = false, ubwcErr = false;
@@ -1021,7 +1033,7 @@ extern "C" bool iceland_dpu_flip_ubwc(uint32_t iova) {
     }
     const uint32_t ovFl = gDpu.ovPendingFlush;
     gDpu.ovPendingFlush = 0u;
-    gDpu.ovLastFlush = ovFl;
+    gDpu.ovLastFlush |= ovFl;
     wr(m, kCtl0Flush, gDpu.flushMask | ovFl);
     gDpu.ubwcFlips++;
     return true;
@@ -1036,7 +1048,7 @@ extern "C" bool iceland_dpu_flip(uint32_t iova) {
     for (unsigned p = 0; p < 4u; ++p) wr(gDpu.mdss.va, kRec0[p] + kRecAddr, iova);
     const uint32_t ovFl = gDpu.ovPendingFlush;
     gDpu.ovPendingFlush = 0u;
-    gDpu.ovLastFlush = ovFl;
+    gDpu.ovLastFlush |= ovFl;
     wr(gDpu.mdss.va, kCtl0Flush, gDpu.flushMask | ovFl);
     return true;
 }
@@ -1260,7 +1272,7 @@ void icelandMdssVblankIsr(void *) {
         if (st & kIrqIntf2Ur) __atomic_fetch_add(&gVb.panelUr[1], 1u, __ATOMIC_RELAXED);
     }
     if (handled != 0u) {
-        wr(m, kMdpIntrClr, handled);
+        wr(m, kMdpIntrClr, handled | (st & (kIrqIntf1Ur | kIrqIntf2Ur)));
         const uint64_t now = mach_absolute_time();
         __atomic_store_n(&gVb.spuriousStreak, 0u, __ATOMIC_RELAXED);
         if ((handled & kIrqIntf1Vsync) != 0u) {
@@ -1404,10 +1416,21 @@ extern "C" uint64_t iceland_dpu_vblank_last_abs(void) {
     return __atomic_load_n(&gVb.lastAbs, __ATOMIC_ACQUIRE);
 }
 
+static uint32_t gIntfEnSaved[2] = {};
+static bool gIntfGated = false;
+
 extern "C" void iceland_dpu_sleep(bool asleep) {
     const uint32_t v = asleep ? 1u : 0u;
     const uint32_t prev = __atomic_exchange_n(&gVb.asleep, v, __ATOMIC_ACQ_REL);
     if (prev == v) return;
+    if (!asleep && gIntfGated && gDpu.live && mdssClocksAlive()) {
+        const uintptr_t m = gDpu.mdss.va;
+        if (gIntfEnSaved[0]) wr(m, kIntfDsi0Off, gIntfEnSaved[0]);
+        if (gIntfEnSaved[1]) wr(m, kIntfDsi1Off, gIntfEnSaved[1]);
+        wr(m, 0x20110u, 0x6u);
+        wr(m, kCtl0Flush, gDpu.flushMask | 0x80000000u);
+        gIntfGated = false;
+    }
     if (gVb.lock && __atomic_load_n(&gVb.attachState, __ATOMIC_ACQUIRE) == 2u) {
         IOLockLock(gVb.lock);
         if (asleep) {
@@ -1423,6 +1446,21 @@ extern "C" void iceland_dpu_sleep(bool asleep) {
         if (asleep) {
             for (int i = 0; i < 200 && __atomic_load_n(&gVb.isrActive, __ATOMIC_ACQUIRE) != 0u; ++i) {
                 IODelay(10);
+            }
+        }
+    }
+    if (asleep) {
+        uint32_t gate = 1u;
+        PE_parse_boot_argn("dpu-sleep-intf", &gate, sizeof gate);
+        if (gate != 0u && gDpu.live && mdssClocksAlive()) {
+            const uintptr_t m = gDpu.mdss.va;
+            gIntfEnSaved[0] = rd(m, kIntfDsi0Off);
+            gIntfEnSaved[1] = rd(m, kIntfDsi1Off);
+            if (gIntfEnSaved[0] || gIntfEnSaved[1]) {
+                wr(m, kIntfDsi0Off, 0u);
+                wr(m, kIntfDsi1Off, 0u);
+                gIntfGated = true;
+                IOSleep(20);
             }
         }
     }
@@ -1529,7 +1567,7 @@ bool ovPlanScene(const struct IcelandDpuOvReq *reqs, unsigned count, bool requir
             r.dst_x > 3392u - r.width || r.dst_y > 2400u - r.height ||
             !r.stride || r.stride > 0xffffu || (r.stride & 3u) != 0u ||
             (uint64_t)r.src_x + r.width > r.stride / 4u) return false;
-        if (requireIova && (r.iova < kOvIovaBase || r.iova >= kOvIovaBase + kOvSlots * kOvSlotBytes)) return false;
+        if (requireIova && (r.iova < kOvIovaBase || r.iova >= kOvIovaEnd)) return false;
 
         const uint32_t endX = r.dst_x + r.width;
         bool any = false;
@@ -1606,18 +1644,31 @@ extern "C" uint32_t iceland_dpu_ov_max_layers(void) {
 }
 
 extern "C" uint32_t iceland_dpu_ov_map(unsigned slot, const uint64_t *pages, unsigned count) {
-    if (!iceland_dpu_ov_ready() || slot >= kOvSlots || !pages || count == 0u ||
-        count > (kOvSlotBytes / 0x1000u)) return 0u;
-    const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
-    const uint32_t basePage = 3u + slotL3 + gDpu.dpL3 + gDpu.panelL3 + slot * (kOvSlotBytes >> 21);
-    uint64_t *l3 = ptTable(basePage);
-    for (unsigned i = 0; i < kOvSlotBytes / 0x1000u; ++i) {
-        l3[i] = (i < count) ? leafEntry(pages[i]) : 0ULL;
+    if (!iceland_dpu_ov_ready() || slot >= kOvTotalSlots || !pages || count == 0u) return 0u;
+    uint32_t l3Off = 0u, maxPages = 0u, iova = 0u;
+    if (slot < kOvLargeSlots) {
+        l3Off    = slot * (kOvSlotBytes >> 21);
+        maxPages = kOvSlotBytes / 0x1000u;
+        iova     = kOvIovaBase + slot * kOvSlotBytes;
+    } else {
+        const uint32_t s = slot - kOvLargeSlots;
+        l3Off    = kOvLargeSlots * (kOvSlotBytes >> 21) + s * (kOvSmallBytes >> 21);
+        maxPages = kOvSmallBytes / 0x1000u;
+        iova     = kOvIovaBase + kOvLargeSlots * kOvSlotBytes + s * kOvSmallBytes;
     }
-    cleanRange(reinterpret_cast<uintptr_t>(l3), (kOvSlotBytes / 0x1000u) * 8u);
-    tlbAll();
+    if (count > maxPages) return 0u;
+    const uint32_t slotL3 = kSlots * (kSlotBytes >> 21);
+    const uint32_t basePage = 3u + slotL3 + gDpu.dpL3 + gDpu.panelL3 + l3Off;
+    uint64_t *l3 = ptTable(basePage);
+    const uint32_t prev = gDpu.ovSlotPages[slot];
+    const uint32_t hi = (count > prev) ? count : prev;
+    for (uint32_t i = 0; i < count; ++i) l3[i] = leafEntry(pages[i]);
+    for (uint32_t i = count; i < prev; ++i) l3[i] = 0ULL;
+    cleanRange(reinterpret_cast<uintptr_t>(l3), (size_t)hi * 8u);
+    gDpu.ovSlotPages[slot] = count;
+    if (prev > 0u) tlbAll();
     gDpu.ovMaps++;
-    return kOvIovaBase + slot * kOvSlotBytes;
+    return iova;
 }
 
 extern "C" bool iceland_dpu_ov_can_plan(const struct IcelandDpuOvReq *reqs, unsigned count) {
@@ -1757,7 +1808,7 @@ extern "C" bool iceland_dpu_ov_disable(bool flushNow) {
     gDpu.ovDisables++;
     if (flushNow) {
         gDpu.ovPendingFlush = 0u;
-        gDpu.ovLastFlush = fl;
+        gDpu.ovLastFlush = (gDpu.ovLastFlush & ~kOvAllDmaFlush) | fl;
         wr(m, kCtl0Flush, fl);
     } else {
         gDpu.ovPendingFlush = fl;
@@ -1771,7 +1822,7 @@ extern "C" bool iceland_dpu_ov_commit_only(void) {
     const uint32_t fl = gDpu.ovPendingFlush;
     gDpu.ovPendingFlush = 0u;
     if (!fl) return true;
-    gDpu.ovLastFlush = fl;
+    gDpu.ovLastFlush = (gDpu.ovLastFlush & ~kOvAllDmaFlush) | fl;
     wr(gDpu.mdss.va, kCtl0Flush, fl);
     gDpu.ovOnlyCommits++;
     return true;
@@ -1793,8 +1844,18 @@ extern "C" int iceland_dpu_ov_enable_set(int en) {
 
 extern "C" void iceland_dpu_ov_stat(char *out, uint32_t outSz) {
     if (!out || !outSz) return;
+    const uint32_t l0 = (&native_legacy_direct != nullptr) ? native_legacy_direct[0] : 0u;
+    const uint32_t lt = (&native_legacy_direct != nullptr) ? native_legacy_direct[3] : 0u;
+    const uint32_t fw = (&native_legacy_direct != nullptr) ? native_legacy_direct[9] : 0u;
+    const uint32_t vd = (&native_legacy_swapstat != nullptr) ? native_legacy_swapstat[15] : 0u;
+    const uint32_t to = (&native_legacy_swap_timeouts != nullptr) ? (uint32_t)native_legacy_swap_timeouts : 0u;
+    const uint32_t vf = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[0] : 0u;
+    const uint32_t vr = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[1] : 0u;
+    const uint32_t vu = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[2] : 0u;
+    const uint32_t vo = (&native_legacy_ov_diag != nullptr) ? native_legacy_ov_diag[3] : 0u;
     snprintf(out, outSz,
-             "rdy=%u/%up en=%u act=%x mask=%x clk=%x maps=%llu stg=%llu only=%llu dis=%llu top=%u,%u+%ux%u",
+             "rdy=%u/%up en=%u act=%x mask=%x clk=%x maps=%llu stg=%llu only=%llu dis=%llu top=%u,%u+%ux%u "
+             "l0=%u lt=%u fw=%u vd=%u to=%u vf=%u(%x/%x) vo=%u",
              gDpu.ovReady ? gDpu.ovMaxLayers : 0u, gDpu.ovPipeCount,
              __atomic_load_n(&gDpu.ovEnabled, __ATOMIC_ACQUIRE),
              gDpu.ovActiveLayerMask, gDpu.ovActiveMask, gDpu.ovClkForced,
@@ -1802,7 +1863,8 @@ extern "C" void iceland_dpu_ov_stat(char *out, uint32_t outSz) {
              (unsigned long long)gDpu.ovStages,
              (unsigned long long)gDpu.ovOnlyCommits,
              (unsigned long long)gDpu.ovDisables,
-             gDpu.ovCurDstX, gDpu.ovCurDstY, gDpu.ovCurW, gDpu.ovCurH);
+             gDpu.ovCurDstX, gDpu.ovCurDstY, gDpu.ovCurW, gDpu.ovCurH,
+             l0, lt, fw, vd, to, vf, vr, vu, vo);
 }
 
 // ---- SM8850P DPU 13.0 DP-out second scanout pipe (DMA0 -> LM_4 -> PP_4 -> INTF_0 on CTL_1) ----

@@ -223,7 +223,7 @@ def main():
                 cmd.append(val)
             i += 1
         cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
-                '-Wno-missing-designated-field-initializers',
+                '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=c_rec['directory'])
 
@@ -247,7 +247,7 @@ def main():
             i += 1
         cmd += ['-Oz', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier',
                 '-Wno-c99-designator', '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
-                '-Wno-missing-designated-field-initializers',
+                '-Wno-missing-designated-field-initializers', '-Wno-unused-but-set-global',
                 '-I', str(tree / '.cache/xnu-work/osfmk'), *extra]
         run(cmd, cwd=rec['directory'])
 
@@ -706,6 +706,15 @@ extern "C" volatile uint32_t native_ufs_dpu_state = 0;
     )
 
     # 7. Archive into libNativeLegacyDisplay.late.a + emit build-report.json
+    # Reuse build_video's helper to keep plain S_REGULAR __TEXT,__const inside __DATA_CONST,__const
+    # so __PRELINK_TEXT fits comfortably after adding PR #10 (pogo + MTP).
+    from build_video import _move_text_const_to_data_const
+    for _obj in (*pogo_objs, *audio_objs, *camera_objs,
+                 out / 'touch/NativeHidInput.late.o', out / 'touch/IcelandMtpDevice.late.o',
+                 out / 'usb/IcelandDwc3.late.o', out / 'wifi/IcelandWifiProbe.o',
+                 out / 'wifi/IcelandWifiRuntime.o', out / 'dp/IcelandDp.o',
+                 aks_late, aes_late, disp_late, gop_late, eth_late):
+        _move_text_const_to_data_const(_obj)
     archive = out / 'libNativeLegacyDisplay.late.a'
     archive.unlink(missing_ok=True)
     archive_objs = [
