@@ -10,9 +10,11 @@
 
 **OPPO Pad 5 Pro 国行版（`OPD2511`）** 的纯源码 UniXNU Format 2 设备仓库（海外版同平台型号为 `OPD2512`），硬件平台为高通 **SM8850P（第五代骁龙 8 至尊版 / Snapdragon 8 Elite Gen 5）**、13.2 英寸 `3392×2400` LCD（最高 144 Hz）、UFS 4.1（256 / 512 GB）、67W SUPERVOOC + 67W UFCS 与 Adreno 840 GPU，目标系统为 **macOS 27.3（`26C5035r`，`arm64e`）**。
 
-本仓库采用 **方案 B（独立设备仓 + `upstream` 同步）**：从同源姊妹机型一加平板 3 Pro（`OPD2513` / [`UniXNU/UniXNU-iceland`](https://github.com/UniXNU/UniXNU-iceland)）分叉建立，**源码已同步至 `f77b02b`**（跳过 3 个二进制 `.icns` 图标），刻意保持 `package/`、`patches/xnu-12377/`、`scripts/` 文件名与符号不变以便持续同步上游更新。
+本仓库采用 **方案 B（独立设备仓 + `upstream` 同步）**：从同源姊妹机型一加平板 3 Pro（`OPD2513` / [`UniXNU/UniXNU-iceland`](https://github.com/UniXNU/UniXNU-iceland)）分叉建立，**源码已同步至 `v2026.12.30`**（跳过 3 个二进制 `.icns` 图标），刻意保持 `package/`、`patches/xnu-12377/`、`scripts/` 文件名与符号不变以便持续同步上游更新。
 
 > **严格零二进制规范**：本仓库**仅包含源码、设备树、内核补丁、ABI 元数据 JSON、构建脚本与纯文本日志**。任何闭源固件（`.bin`/`.fw`/`.mbn`/`.tlv`/`.img`）、IPSW/DMG/AEA 镜像、kernelcache、`data.dbr`、`.icns` 图标、Mach-O/ELF 二进制或编译产物均**不会**进入 Git。
+
+> **苹果在线服务说明**：本仓库**暂不提供**也不包含任何与 **Apple ID、iCloud、Apple Music** 等苹果在线账号或 DRM 服务相关的补丁、绕过脚本或配置，仅专注于本地硬件驱动与开源移植。
 
 ### 与上游同步更新
 
@@ -20,7 +22,7 @@
 
 ```sh
 git fetch upstream
-git diff --stat f77b02b..upstream/main -- package patches tools .github/workflows/cloud-build.yml
+git diff --stat v2026.12.30..upstream/main -- package patches tools .github/workflows/cloud-build.yml
 ```
 
 ### 实机启动前必查清单（`OPD2511`）
@@ -69,9 +71,11 @@ python3 scripts/porting-record.py check --device ../UniXNU-opd2511
 
 Source-only UniXNU Format 2 device repository for **OPPO Pad 5 Pro CN (`OPD2511`)** (global variant: `OPD2512`), powered by Qualcomm **SM8850P / Snapdragon 8 Elite Gen 5**, 13.2" `3392×2400` 144 Hz LCD, UFS 4.1 256/512 GB, 67W SUPERVOOC + 67W UFCS, and Adreno 840, targeting **macOS 27.3 (`26C5035r`, `arm64e`)**.
 
-This repository follows **Option B (standalone device repo synced from upstream)**: forked from sister device OnePlus Pad 3 Pro (`OPD2513` / [`UniXNU/UniXNU-iceland`](https://github.com/UniXNU/UniXNU-iceland)) and **synced through `f77b02b`** (skipping 3 binary `.icns` icon files). Shared filenames and symbols under `package/`, `patches/xnu-12377/`, and `scripts/` are intentionally preserved for ongoing upstream sync.
+This repository follows **Option B (standalone device repo synced from upstream)**: forked from sister device OnePlus Pad 3 Pro (`OPD2513` / [`UniXNU/UniXNU-iceland`](https://github.com/UniXNU/UniXNU-iceland)) and **synced through `v2026.12.30`** (skipping 3 binary `.icns` icon files). Shared filenames and symbols under `package/`, `patches/xnu-12377/`, and `scripts/` are intentionally preserved for ongoing upstream sync.
 
 > **Zero-Binaries Policy**: Source code, device trees, kernel patches, ABI metadata JSON, build scripts, and plain-text logs only. No proprietary firmware blobs, IPSWs, DMGs, kernelcaches, `data.dbr`, `.icns` icons, or compiled binaries are stored in Git.
+
+> **Apple Online Services Notice**: This repository does **not** provide or include any patches, workarounds, or configurations for Apple online account or DRM services (including **Apple ID, iCloud, and Apple Music**). It focuses strictly on local hardware drivers and open-source porting.
 
 ### Syncing Upstream Updates
 
@@ -79,7 +83,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full sync baseline, synced commits, and
 
 ```sh
 git fetch upstream
-git diff --stat f77b02b..upstream/main -- package patches tools .github/workflows/cloud-build.yml
+git diff --stat v2026.12.30..upstream/main -- package patches tools .github/workflows/cloud-build.yml
 ```
 
 ### Real-Device Pre-Flight Checklist (`OPD2511`)
