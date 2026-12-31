@@ -6,11 +6,10 @@
 
 ---
 
-## 1. 当前同步基线（截至 2026-12-30）
+## 1. 当前同步基线（截至 2026-12-29）
 
 | 仓库 | 本地分支 / 同步点 | 上游远端（`upstream`） | 当前远端 HEAD | 状态说明 |
 | --- | --- | --- | --- | --- |
-| 2026-12-30 | `v0.31` | `UniXNU-iceland@v0.31` | 同步 UFS3、VPU `vpufix9`、DPU/DP、GPU/CPU 功耗温控、Wi-Fi/BT、Pogo 更新；移除 `PadUpdater` 并补充苹果在线服务暂不提供声明 | 保持零二进制与 `opd2511` 专属配置 | 待实机 |
 | `UniXNU-opd2511` | `main`（代码已同步至 `f77b02b`） | `UniXNU/UniXNU-iceland` (`main`) | `f77b02b` | **源码已追平上游 `f77b02b`**（跳过 3 个二进制 `.icns` 图标；保留 `OPD2511` 配置、`svooc=0`、`scripts/package.sh`、`package.yml`） |
 | `uefi-opd2511` | `opd2511`（分叉自 `76af4c5b`） | `UniXNU/uefi-iceland` (`iceland`) | `4972f097` | 线性落后 **1** 条待评估提交（`4972f097`：仅限 16 GB RAM，待确认实机容量后合入） |
 

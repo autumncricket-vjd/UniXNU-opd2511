@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SDK="${MACOS_SDK:-/opt/unixnu-linux/sdks/MacOSX26.1.sdk}"
+SDK="/home/hai/droidvm-build/macos/toolchains/sdks/MacOSX26.1.sdk"
 CLANG="/opt/unixnu-linux/llvm/bin/clang"
 LD64="/opt/unixnu-linux/CommandLineTools/usr/bin/ld"
-STUBS="${UNIXNU_AUDIO_STUBS:-${UNIXNU_OUT:-./build}/audio-hal-macos27/tbd-stubs}"
-PKG="${UNIXNU_PKG:-$(cd "$(dirname "$0")/../../package" && pwd)}"
-DIR="$(cd "$(dirname "$0")" && pwd)"
-WORK="${UNIXNU_OUT:-./build}/pad-audio-build"
+STUBS="/home/hai/unixnu-out/iceland/audio-hal-macos27/tbd-stubs"
+PKG="/mnt/e/unixnu-pad3pro-macos/checkouts/UniXNU-sheng/package"
+DIR="/mnt/e/unixnu-pad3pro-macos/tools/PadAudio"
+WORK="/home/hai/unixnu-out/pad-audio-build"
 mkdir -p "$WORK"
 
 cp "$STUBS/stub_0_libSystem.B.S" "$WORK/sys.S"
@@ -64,11 +64,11 @@ lld -flavor darwin -arch arm64e -platform_version macos 26.0 26.1 -dylib \
   -compatibility_version 1.0 -current_version 1.0 \
   "$WORK/cf.o" -o "$WORK/CoreFoundation.dylib"
 
-WORK="$WORK" python3 - << 'PY'
-import os, struct
+python3 - << 'PY'
+import struct
 from pathlib import Path
-for p in (os.path.join(os.environ['WORK'], 'libSystem.B.dylib'),
-          os.path.join(os.environ['WORK'], 'CoreFoundation.dylib')):
+for p in ('/home/hai/unixnu-out/pad-audio-build/libSystem.B.dylib',
+          '/home/hai/unixnu-out/pad-audio-build/CoreFoundation.dylib'):
     b = bytearray(Path(p).read_bytes())
     struct.pack_into('<I', b, 8, 2)  # CPU_SUBTYPE_ARM64E
     Path(p).write_bytes(b)
